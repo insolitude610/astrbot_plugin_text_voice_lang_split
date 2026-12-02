@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import re
 
 from astrbot.api import AstrBotConfig, logger
@@ -9,20 +10,35 @@ from astrbot.core.message.components import Plain, Record
 from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 
-try:  # WebChat's special default persona; absent on some AstrBot versions.
-    from astrbot.core.astr_main_agent_resources import (
-        CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT,
-    )
-except Exception:  # pragma: no cover - older AstrBot
-    CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT = ""
-    logger.debug(
-        "[text_voice_lang_split] CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT unavailable; "
-        "the WebChat special default persona will not be injected"
-    )
-
 from . import context_utils, text_utils, voice_utils
 from .tools import VoiceTool
 from .tools.voice_tool import build_description
+
+
+def _load_chatui_special_default_prompt() -> str:
+    """Read the WebChat special default persona from wherever it lives.
+
+    AstrBot <= 4.29 keeps it in ``astrbot.core.astr_main_agent_resources``;
+    4.30 deleted that module and moved the constant to
+    ``astrbot.core.astr_agent_runtime.main_agent.persona`` (also wrapping it in
+    ``<persona_instructions>``). Both locations are tried so the WebChat
+    special-default persona keeps being injected after the upgrade.
+    """
+    for module_name in (
+        "astrbot.core.astr_main_agent_resources",
+        "astrbot.core.astr_agent_runtime.main_agent.persona",
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except Exception:  # noqa: BLE001 - the other layout simply lacks it
+            continue
+        value = getattr(module, "CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT", None)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT = _load_chatui_special_default_prompt()
 
 # Only a whole sentence repeated verbatim is collapsed: the boundary must be a
 # sentence terminator, so laughter / stutters ("哈哈哈…", "好的好的") are never

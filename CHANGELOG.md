@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.13.7
+
+- **修复：AstrBot 4.30 不再能加载本插件。** 4.30 删除了 `astrbot.core.star.session_llm_manager`，而 `main.py` / `voice_utils.py` 都在模块顶层无保护地导入 `SessionServiceManager`，于是 `ModuleNotFoundError` 让整个插件加载失败。改为可降级的导入，并新增 `session_tts_enabled()` 承接判断：≤4.29 仍调用原 API（行为不变）；4.30 返回放行，由紧随其后的 `get_config(umo)`（已叠加会话覆盖的 `AstrBotConfigSnapshot`）决定——4.30 会把 `session_service_config.tts_enabled` 一次性迁移为 `provider_tts_settings.enable` 并删除旧键，再读旧键只会误伤仍可发声的会话。异常时按 `voice_gate_env` 的既有约定 fail-closed。
+- **修复：AstrBot 4.30 下人格注入静默失效。** `resolve_selected_persona` 在 4.30 的返回元组从 4 项缩为 3 项（去掉了未使用的 key），而 `context_utils` 按固定 4 项解包，`ValueError` 被 `except` 吞掉后人格块恒为空——配置为 `translate_context_mode = persona_context` 时译文参考里的人格一直是空的。改为按位置读取（人格恒为第 2 项、标志恒为最后一项），两种签名都可用。
+- **修复：AstrBot 4.30 下 WebChat 特殊默认人格提示词恒为空。** 4.30 删除了 `astrbot.core.astr_main_agent_resources` 并把常量移到 `astrbot.core.astr_agent_runtime.main_agent.persona`（并包上 `<persona_instructions>`）。改为先试旧位置、再试新位置。
+- **测试**：新增 3 条用例锁定 4.30 的三元组契约与两种元组长度，并把 3 处 `patch` 目标从已消失的 `SessionServiceManager` 改为 `session_tts_enabled`。
 ## v1.13.6
 
 - **移除 `streaming_follow_up_delay`。** 流式下文字一定先于语音到达（语音必须等整段文字生成完才能翻译 + TTS），这个固定延迟只是在语音本已晚十几秒的情况下再晚 1.5 秒。现在流式语音在音频生成完成后立刻发出；配置项从 schema 删除（已保存的旧键被忽略）。

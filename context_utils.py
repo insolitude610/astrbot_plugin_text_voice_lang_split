@@ -205,6 +205,26 @@ def _persona_prompt(persona) -> str:
     return prompt.strip()
 
 
+def _unpack_persona_result(resolved) -> tuple[object | None, bool]:
+    """Split ``resolve_selected_persona``'s result across AstrBot versions.
+
+    The resolver returns ``(system_prompt, persona, key, use_webchat_special_default)``
+    on <= 4.29 and ``(system_prompt, persona, use_webchat_special_default)`` on
+    4.30, which dropped the unused key. Unpacking a fixed arity therefore raised
+    ``ValueError`` on 4.30 and silently disabled persona injection, so the tail is
+    read positionally instead: the persona is always second, the flag is always
+    last, and the third element is either the flag (4.30) or an ignored key.
+
+    Returns ``(persona, use_webchat_special_default)``, or ``(None, False)``
+    when the result does not have the expected shape.
+    """
+    if not isinstance(resolved, (tuple, list)) or len(resolved) < 2:
+        return None, False
+    persona = resolved[1]
+    flag = resolved[-1] if len(resolved) > 2 else False
+    return persona, bool(flag)
+
+
 async def resolve_persona_prompt(
     context,
     event,
@@ -245,9 +265,11 @@ async def resolve_persona_prompt(
         kwargs["provider_settings"] = provider_settings or {}
 
     try:
-        _, persona, _, use_webchat_special_default = await resolver(**kwargs)
+        resolved = await resolver(**kwargs)
     except Exception:  # noqa: BLE001
         return ""
+
+    persona, use_webchat_special_default = _unpack_persona_result(resolved)
 
     prompt = _persona_prompt(persona)
     if prompt:
