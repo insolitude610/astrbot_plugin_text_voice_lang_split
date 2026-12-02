@@ -13,12 +13,29 @@ from astrbot.api import logger, sp
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Record
 
-try:  # AstrBot <= 4.29: the per-session TTS toggle lives in this module.
-    from astrbot.core.star.session_llm_manager import SessionServiceManager
-except Exception:  # AstrBot >= 4.30 removed it; see session_tts_enabled().
-    SessionServiceManager = None
-
 from . import text_utils, translate
+
+_SESSION_SERVICE_MODULE = "astrbot.core.star.session_llm_manager"
+
+
+def _import_session_service_manager():
+    """Return ``SessionServiceManager``, or ``None`` when 4.30 removed it.
+
+    Only "that module is gone" may degrade to "no session check", which is the
+    4.30 case. A module that exists but fails to import for any other reason
+    means a broken <= 4.29 install; silently approving TTS there would override
+    a switch the operator explicitly turned off, so the error is re-raised.
+    """
+    try:
+        from astrbot.core.star.session_llm_manager import SessionServiceManager
+    except ImportError as exc:
+        if getattr(exc, "name", None) != _SESSION_SERVICE_MODULE:
+            raise
+        return None
+    return SessionServiceManager
+
+
+SessionServiceManager = _import_session_service_manager()
 
 TVLS_ENABLED_KEY = "tvls_enabled"
 

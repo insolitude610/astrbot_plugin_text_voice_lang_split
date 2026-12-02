@@ -250,7 +250,6 @@ async def resolve_persona_prompt(
     platform_name = platform_getter() if callable(platform_getter) else ""
     kwargs = {
         "umo": getattr(event, "unified_msg_origin", None),
-        "conversation_persona_id": conversation_persona_id,
         "platform_name": platform_name,
     }
     try:
@@ -261,6 +260,13 @@ async def resolve_persona_prompt(
         parameter.kind == inspect.Parameter.VAR_KEYWORD
         for parameter in parameters.values()
     )
+    # 4.30 dropped `conversation_persona_id` (the session's persona is resolved
+    # internally) and 4.29 requires it; send it only when the installed
+    # resolver accepts it, exactly like `provider_settings` below. Passing it
+    # unconditionally raised TypeError on 4.30, which the handler swallowed, so
+    # persona injection stayed empty.
+    if "conversation_persona_id" in parameters or accepts_kwargs:
+        kwargs["conversation_persona_id"] = conversation_persona_id
     if "provider_settings" in parameters or accepts_kwargs:
         kwargs["provider_settings"] = provider_settings or {}
 

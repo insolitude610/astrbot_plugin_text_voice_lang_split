@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.13.8
+
+- **修复（v1.13.7 未修好）：4.30 还删掉了 `conversation_persona_id` 形参。** 4.30 的 `resolve_selected_persona(self, *, umo, platform_name)` 不再接受该关键字，而调用处无条件传入，于是 `TypeError` 又被同一个 `except` 吞掉——人格注入依旧恒为空，只是异常类型从 `ValueError` 换成了 `TypeError`（实机日志已复现）。改为按形参集探测（与既有的 `provider_settings` 同一套逻辑），只有解析器确实接受时才传；并补 2 条用严格形参假解析器的用例，避免“返回侧定型了、入参侧没定”的半吊子守卫。
+- **加固**：`session_llm_manager` 的降级只在该模块**本身**缺失时生效（校验 `ImportError.name`），其余导入失败仍然上抛，避免把 4.29 的坏安装静默放行成“无会话检查”。
+
 ## v1.13.7
 
 - **修复：AstrBot 4.30 不再能加载本插件。** 4.30 删除了 `astrbot.core.star.session_llm_manager`，而 `main.py` / `voice_utils.py` 都在模块顶层无保护地导入 `SessionServiceManager`，于是 `ModuleNotFoundError` 让整个插件加载失败。改为可降级的导入，并新增 `session_tts_enabled()` 承接判断：≤4.29 仍调用原 API（行为不变）；4.30 返回放行，由紧随其后的 `get_config(umo)`（已叠加会话覆盖的 `AstrBotConfigSnapshot`）决定——4.30 会把 `session_service_config.tts_enabled` 一次性迁移为 `provider_tts_settings.enable` 并删除旧键，再读旧键只会误伤仍可发声的会话。异常时按 `voice_gate_env` 的既有约定 fail-closed。
