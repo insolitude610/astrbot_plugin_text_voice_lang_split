@@ -8,7 +8,6 @@ from astrbot.api.star import Context, Star
 from astrbot.core.message.components import Plain, Record
 from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
-from astrbot.core.star.session_llm_manager import SessionServiceManager
 
 try:  # WebChat's special default persona; absent on some AstrBot versions.
     from astrbot.core.astr_main_agent_resources import (
@@ -502,7 +501,7 @@ class TextVoiceLangSplit(Star):
             logger.debug("[text_voice_lang_split] No TTS provider configured, skip")
             return
 
-        if not await SessionServiceManager.should_process_tts_request(event):
+        if not await voice_utils.session_tts_enabled(event):
             logger.debug("[text_voice_lang_split] TTS disabled for session, skip")
             return
 

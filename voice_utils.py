@@ -12,7 +12,11 @@ from dataclasses import dataclass
 from astrbot.api import logger, sp
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Record
-from astrbot.core.star.session_llm_manager import SessionServiceManager
+
+try:  # AstrBot <= 4.29: the per-session TTS toggle lives in this module.
+    from astrbot.core.star.session_llm_manager import SessionServiceManager
+except Exception:  # AstrBot >= 4.30 removed it; see session_tts_enabled().
+    SessionServiceManager = None
 
 from . import text_utils, translate
 
@@ -72,6 +76,34 @@ def voice_gate_text(text, config, filter_patterns) -> VoiceGate:
     return VoiceGate(True, VOICE_GATE_OK, filtered, length, max_chars)
 
 
+async def session_tts_enabled(event) -> bool:
+    """Whether this session still accepts TTS.
+
+    AstrBot <= 4.29 kept the per-session switch in ``SessionServiceManager``.
+    4.30 deleted that module and replaced the feature with session configuration
+    overrides: the legacy ``session_service_config.tts_enabled`` is migrated once
+    to ``provider_tts_settings.enable``, and ``Context.get_config(umo)`` then
+    resolves the session's effective profile. Because every caller here checks
+    ``get_config(umo)`` right afterwards, the 4.30 path simply approves and lets
+    that authoritative snapshot decide: re-reading the legacy key would be worse
+    than useless, since 4.30 deletes it and a stale copy would silence a TTS the
+    framework itself would still grant.
+
+    Approval on the legacy path is fail-closed like the caller: an unexpected
+    error there must not turn into a voice. On 4.30 there is nothing to call.
+    """
+    if SessionServiceManager is None:
+        return True
+    try:
+        return bool(await SessionServiceManager.should_process_tts_request(event))
+    except Exception:
+        logger.warning(
+            "[text_voice_lang_split] Session TTS check failed; treating TTS as off",
+            exc_info=True,
+        )
+        return False
+
+
 async def voice_gate_env(context, config, event, tts_provider=None) -> VoiceGate:
     """Decide whether the environment can produce a voice right now.
 
@@ -85,7 +117,7 @@ async def voice_gate_env(context, config, event, tts_provider=None) -> VoiceGate
             tts_provider = context.get_using_tts_provider(event.unified_msg_origin)
         if not tts_provider:
             return VoiceGate(False, VOICE_GATE_NO_PROVIDER)
-        if not await SessionServiceManager.should_process_tts_request(event):
+        if not await session_tts_enabled(event):
             return VoiceGate(False, VOICE_GATE_SESSION_TTS_OFF)
         provider_config = context.get_config(event.unified_msg_origin)
         if not provider_config.get("provider_tts_settings", {}).get("enable", False):
