@@ -10,7 +10,7 @@ AstrBot plugin that translates LLM text before TTS, enabling display in one lang
 | Non-streaming (tool ON) | `on_decorating_result` + `on_llm_response(priority=-1000)` + `after_message_sent(priority=999)` | Decoration delivers **text only** (and always sets `GENERAL_RESULT`, which blocks the built-in TTS). `on_llm_response` marks `_tvls_final_seen`; the `after_message_sent` that follows services the voice from the **delivered** text. An exact all-plain repeat of the delivered text after a tool call is suppressed and the voice is serviced immediately |
 | Streaming | `@filter.on_llm_request` → `@filter.on_llm_response` | `on_llm_request` patches `event.send_streaming`; the wrapper runs the voice follow-up after the stream (`stream_ok` guards a failed stream) |
 
-Key: `on_decorating_result` does NOT fire for `STREAMING_RESULT` (`result_decorate/stage.py:134-135` returns immediately), but it DOES fire for `STREAMING_FINISH` (`stage.py:137` sets `is_stream=True` and the hooks still run — that is where the repeated "pre-send event hook may not work correctly" warnings come from). `after_message_sent` does NOT fire for `STREAMING_RESULT` (RespondStage returns before dispatch), so streaming keeps its own owner — and, conversely, the non-streaming gate in `on_decorating_result` is the less-exercised of the two here; it remains the only seam for `stream_to_general` platforms (`internal.py:302-305`, `:429-439`). On platforms with `support_streaming_message=False` (e.g. aiocqhttp) `_ship_turn_with_voice` is still reachable under `streaming_response=true` + `"turn_off"`.
+Key: `on_decorating_result` does NOT fire for `STREAMING_RESULT` (`result_decorate/stage.py:134-135` returns immediately), but it DOES fire for `STREAMING_FINISH` (`stage.py:137` sets `is_stream=True` and the hooks still run — that is where the repeated "pre-send event hook may not work correctly" warnings come from). `after_message_sent` fires ONLY from `respond/stage.py:412`, which is unreachable for both `STREAMING_RESULT` (returns at `:313`) and `STREAMING_FINISH` (returns at `:208-210`, before `:412`). So streaming keeps its own owner — and, conversely, the non-streaming gate in `on_decorating_result` is the less-exercised of the two here; it remains the only seam for `stream_to_general` platforms (`internal.py:302-305`, `:429-439`). On platforms with `support_streaming_message=False` (e.g. aiocqhttp) `_ship_turn_with_voice` is still reachable under `streaming_response=true` + `"turn_off"`.
 
 Consequence: every outbound change on the streaming path has to happen inside the
 patched `event.send_streaming` — that wrapper is the last hook before the platform
@@ -251,7 +251,37 @@ Known boundaries:
 
 ## Streaming voice mechanism (v1.5.0+)
 
-`on_llm_request` runs BEFORE agent. It monkey-patches `event.send_streaming`:
+`_ensure_stream_patch(event)` monkey-patches `event.send_streaming`. It is called
+from **two** hooks and is idempotent via `_tvls_stream_patched`:
+
+| Hook | Why |
+|------|-----|
+| `on_waiting_llm_request` | **The reliable install point on 4.30.** Dispatched at `agent_input.py:433` inside `prepare_agent_input`, called from `internal.py:133` — strictly before `set_result`/`yield` at `internal.py:192-198`, hence strictly before `respond/stage.py:301`. |
+| `on_llm_request` | Additive, for runtimes that only dispatch this hook (dify/coze/dashscope/deerflow, `third_party.py:353`). Also owns `_reset_turn_state` and `_capture_translation_context`. |
+
+**Why the waiting hook is required (v1.13.9).** AstrBot 4.30 dispatches
+`OnLLMRequestEvent` from the *background turn task*
+(`astr_agent_runtime/main_agent/builder.py:234-243`, reached via
+`agent/runtime.py:445`'s `asyncio.create_task(execute())`), so `on_llm_request`
+could run **after** `RespondStage` had already resolved and invoked
+`await event.send_streaming(...)` at `respond/stage.py:301`. Rebinding an
+attribute cannot wrap a coroutine that is already running, so the wrapper never
+ran. Evidence from `astrbot.log`, one event object:
+
+```
+23:33:08.214  respond.stage:241  Prepare to send / Applying streaming output
+23:33:11.321  [TVLS-DIAG] on_llm_request ENTER id(event)=2682010054880
+23:33:20.962  Agent 使用工具 (same event id)
+```
+
+Corroboration: `Streaming: translating` appears **0** times across the 19 voice
+turns of 2026-12-03, but **71** times across the 71 voice turns of 11-26..12-02
+(`respond.stage:237` → `:241` line-number shift marks the 4.29.4→4.30.0 change).
+
+The handler must return `None` and must never call `stop_event()`:
+`call_event_hook` discards return values and reports "stopped" as
+`event.is_stopped()` (`context_utils.py:189`), and `agent_input.py:433` treats a
+truthy result as "reject this input" — the user's message would be dropped.
 
 ```python
 async def _patched(stream, *args, **kwargs):

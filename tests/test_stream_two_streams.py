@@ -1,0 +1,342 @@
+"""Regression tests for the 2026-12-03 missing-voice + duplicate pair.
+
+WHY THIS FILE WAS REWRITTEN TWICE (2026-12-04)
+----------------------------------------------
+v1 imported `_restates_earlier_reply` and used a `_tvls_tool_step_had_text` extra.
+Neither exists in `main.py` — they belonged to a fix attempt rolled back before
+completion, so the suite died at import and could gate nothing.
+
+v2 (mine) then modelled the duplicate as TWO `send_streaming` calls. That premise
+was false and the suite would have blessed production-dead code. On AstrBot 4.30
+a whole turn is ONE `send_streaming` call:
+
+  * `InternalAgentSubStage.process` calls `present_turn(...)` once
+    (internal.py:173) and hands that single generator to the event at
+    internal.py:192-198;
+  * the tool boundary is yielded *inside* that stream as
+    `MessageChain(chain=[], type="break")` (agent_output.py:296-297);
+  * `qq_official` closes the current bubble on `break` and opens a new one
+    (qqofficial_message_event.py:381-397) — that is why the user sees two
+    messages while the plugin sees ONE filtered pass.
+
+So the restatement arrives in the SAME `_filtered` call, after a `break`, with
+`delivered` intact. The fixtures below model that production shape. A
+second-call variant is kept only as a compatibility case.
+
+Confirmed defects (astrbot.log, 2026-12-03):
+
+  1. NO VOICE. `event.send_streaming` is resolved+invoked at
+     respond/stage.py:301 during RespondStage, but the plugin reassigns it
+     (main.py `on_llm_request`) from a BACKGROUND turn task
+     (agent/runtime.py:445). Rebinding cannot wrap an already-invoked
+     coroutine, so the wrapper — the only path that ever produced audio here
+     (66/66 "Voice ready" lines) — never runs on 4.30.
+
+  2. DUPLICATE TEXT. The model writes the reply in the step that calls
+     `tvls_send_voice`, then writes it again after the tool result.
+
+Run: & "D:\\AstrBotLauncher-0.1.5.5\\AstrBot\\venv\\Scripts\\python.exe" tests\\test_stream_two_streams.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+# The suite ships inside the plugin package. Putting the *package directory's*
+# parent first means the modules imported below are the ones next to this file,
+# not whatever copy happens to be installed live (README §5.1).
+_HERE = Path(__file__).resolve()
+sys.path.insert(0, r"D:\AstrBotLauncher-0.1.5.5\AstrBot")
+sys.path.insert(0, str(_HERE.parents[2]))
+
+from astrbot.core.message.components import Plain  # noqa: E402
+from astrbot.core.message.message_event_result import MessageChain  # noqa: E402
+
+from astrbot_plugin_text_voice_lang_split import voice_utils  # noqa: E402
+from astrbot_plugin_text_voice_lang_split.main import (  # noqa: E402
+    TextVoiceLangSplit,
+)
+
+# The real duplicate pair measured in conversation 54 on 2026-12-03.
+# difflib ratio 0.619 — a paraphrase, NOT a verbatim copy.
+_DUP_A = "商场一般十点才开门呢，外面冷，主人先去旁边的便利店或者肯德基坐会儿喝杯热的暖暖身子喵~"
+_DUP_B = "商场一般要十点才开门呢，主人先去旁边便利店买杯热豆浆暖暖手，跟朋友慢慢等就好了喵~"
+
+# Legitimate intro -> tool -> answer. Same structure as the duplicate, but the
+# second text is new information, and it is *more* similar to the first than the
+# real duplicate is (ratio 0.640 vs 0.619). Any similarity threshold that drops
+# the measured duplicate also drops this, which is why structure alone cannot be
+# the whole rule.
+_NEW_A = "商场十点开门喵~"
+_NEW_B = "商场十点开门啦，主人现在去刚好喵~"
+
+# A second legitimate pair, deliberately high-overlap.
+_LONG_A = "主人稍等，我去查一下今天的天气喵~"
+_LONG_B = "查到了，今天下午有雨，主人记得带伞喵~"
+
+_BREAK = MessageChain(chain=[], type="break")
+
+
+class FakeEvent:
+    """Minimal AstrMessageEvent stand-in covering the extras + send API."""
+
+    def __init__(self) -> None:
+        self._extras: dict = {}
+        self.unified_msg_origin = "test:private:1"
+        self.send_streaming = None
+        self.received: list[str] = []
+        self.break_count = 0
+
+    def get_extra(self, key, default=None):
+        return self._extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self._extras[key] = value
+
+    def track_temporary_local_file(self, path):  # noqa: D102 - no-op on purpose
+        return None
+
+
+def build_plugin() -> TextVoiceLangSplit:
+    """Construct the plugin without running __init__ (no live Context needed)."""
+    plugin = TextVoiceLangSplit.__new__(TextVoiceLangSplit)
+    plugin.context = None
+    plugin._streaming_texts = {}
+    plugin._filter_patterns = []
+    plugin._tts_semaphore = None
+    plugin._bg_tasks = set()
+    plugin._terminated = False
+    plugin._persona_api_warned = False
+    plugin.config = {"enable_llm_voice_tool": True, "tts_max_chars": 999}
+    return plugin
+
+
+def turn_stream(*, text_a: str, text_b: str | None = None):
+    """The production shape: ONE generator holding text A, a break, then text B."""
+
+    async def _gen():
+        yield MessageChain(chain=[Plain(text=text_a)])
+        if text_b is not None:
+            yield _BREAK
+            yield MessageChain(chain=[Plain(text=text_b)])
+
+    return _gen()
+
+
+def prepare(event: FakeEvent, plugin: TextVoiceLangSplit) -> None:
+    """Install a recording `original`, then let the plugin wrap it.
+
+    The production wrapper captures `original = event.send_streaming` at install
+    time and later calls `await original(_filtered(stream))`, so the recorder must
+    be in place *before* the install hook runs.
+    """
+
+    async def _recorder(stream, *a, **kw):
+        async for chain in stream:
+            if chain.type == "break":
+                event.break_count += 1
+                event.received.append("<break>")
+                continue
+            event.received.append(chain.get_plain_text())
+
+    event.send_streaming = _recorder
+
+    async def _install():
+        req = type("R", (), {"system_prompt": "", "contexts": []})()
+        with patch.object(
+            TextVoiceLangSplit,
+            "_capture_translation_context",
+            new=AsyncMock(return_value=None),
+        ):
+            await plugin.on_llm_request(event, req)
+
+    asyncio.run(_install())
+
+
+def drive(
+    event: FakeEvent,
+    stream,
+    *,
+    voice_requested: bool,
+    tool_step_had_text: bool = False,
+):
+    """Push the turn's single stream through the installed wrapper."""
+    if voice_requested:
+        event.set_extra("_tvls_voice_requested", True)
+    if tool_step_had_text:
+        event.set_extra("_tvls_tool_step_had_text", True)
+
+    async def _run():
+        wrapped = event.send_streaming
+        with patch.object(
+            voice_utils, "send_streaming_follow_up", new=AsyncMock()
+        ) as follow_up:
+            await wrapped(stream)
+        return follow_up
+
+    return asyncio.run(_run())
+
+
+def _turn(*, text_a, text_b=None, voice_requested=True, tool_step_had_text=False):
+    plugin = build_plugin()
+    event = FakeEvent()
+    prepare(event, plugin)
+    follow_up = drive(
+        event,
+        turn_stream(text_a=text_a, text_b=text_b),
+        voice_requested=voice_requested,
+        tool_step_had_text=tool_step_had_text,
+    )
+    return event, follow_up
+
+
+def _texts(event: FakeEvent) -> list[str]:
+    return [item for item in event.received if item != "<break>"]
+
+
+# ── defect 1: the wrapper must be installed, and must run ───────────────────
+
+
+def test_on_llm_request_installs_a_wrapper_over_send_streaming():
+    """The plugin must replace send_streaming; without it no voice is possible."""
+    plugin = build_plugin()
+    event = FakeEvent()
+
+    async def _original(stream, *a, **kw):  # pragma: no cover - never called
+        return None
+
+    event.send_streaming = _original
+
+    async def _install():
+        req = type("R", (), {"system_prompt": "", "contexts": []})()
+        with patch.object(
+            TextVoiceLangSplit,
+            "_capture_translation_context",
+            new=AsyncMock(return_value=None),
+        ):
+            await plugin.on_llm_request(event, req)
+
+    asyncio.run(_install())
+    assert event.send_streaming is not _original, (
+        "on_llm_request did not replace event.send_streaming"
+    )
+    assert getattr(event, "_tvls_stream_patched", False) is True
+
+
+def test_wrapper_delivers_the_stream_text_to_the_original():
+    """The wrapper must not swallow the reply it is only observing."""
+    event, _ = _turn(text_a=_DUP_A)
+    assert _texts(event) == [_DUP_A], event.received
+
+
+def test_wrapper_forwards_the_break_marker():
+    """Segment boundaries must survive: the adapter needs them to split bubbles."""
+    event, _ = _turn(text_a=_DUP_A, text_b=_DUP_B)
+    assert event.break_count == 1, f"break not forwarded: {event.received!r}"
+
+
+def test_wrapper_runs_the_voice_follow_up_once_for_the_turn():
+    """The streaming follow-up is the only path that ever produced audio."""
+    _, follow_up = _turn(text_a=_DUP_A)
+    assert follow_up.await_count == 1, (
+        "send_streaming_follow_up was not called once for the turn"
+    )
+
+
+# ── defect 2: a restatement after the tool must not reach the user ──────────
+
+
+def test_post_tool_restatement_is_dropped():
+    """The 12-03 duplicate shape: same turn, tool step had text, model restates.
+
+    EXPECTED TO FAIL until the restatement suppressor is implemented in the
+    streaming delivery path (see module docstring).
+    """
+    event, _ = _turn(
+        text_a=_DUP_A,
+        text_b=_DUP_B,
+        voice_requested=True,
+        tool_step_had_text=True,
+    )
+    assert _texts(event) == [_DUP_A], (
+        f"the restatement reached the user: {event.received!r}"
+    )
+
+
+def test_legitimate_intro_then_answer_survives():
+    """Same structure, higher similarity than the real duplicate — must survive.
+
+    `_NEW_B` scores 0.640 against `_NEW_A` while the measured duplicate scores
+    0.619, so a similarity threshold tuned to drop the duplicate would eat this.
+    """
+    event, _ = _turn(
+        text_a=_NEW_A,
+        text_b=_NEW_B,
+        voice_requested=True,
+        tool_step_had_text=True,
+    )
+    assert _texts(event) == [_NEW_A, _NEW_B], (
+        f"a legitimate intro->answer was dropped: {event.received!r}"
+    )
+
+
+def test_healthy_turn_keeps_both_segments():
+    """A turn whose tool step carried no text is never a duplicate."""
+    event, _ = _turn(
+        text_a=_LONG_A,
+        text_b=_LONG_B,
+        voice_requested=True,
+        tool_step_had_text=False,
+    )
+    assert _texts(event) == [_LONG_A, _LONG_B], event.received
+
+
+# ── voice must survive a dropped segment ────────────────────────────────────
+
+
+def test_voice_text_survives_a_dropped_post_tool_segment():
+    """Dropping the restatement must not leave the turn mute.
+
+    If the dropped segment is the only text the wrapper accumulated, the
+    follow-up is called with an empty string and the voice gate refuses it
+    (voice_utils.voice_gate_text -> "empty"), converting a duplicate into
+    silence. The turn's delivered text must remain the voice source.
+    """
+    event, follow_up = _turn(
+        text_a=_DUP_A,
+        text_b=_DUP_B,
+        voice_requested=True,
+        tool_step_had_text=True,
+    )
+    assert follow_up.await_count == 1
+    args = follow_up.await_args
+    assert args is not None, "send_streaming_follow_up was never awaited"
+    # The plugin passes the accumulated streaming text as a dict keyed by umo.
+    streaming_texts = args.args[4] if len(args.args) > 4 else None
+    spoken = ""
+    if isinstance(streaming_texts, dict):
+        spoken = streaming_texts.get(event.unified_msg_origin, "")
+    assert spoken.strip(), (
+        "the turn would be voiced from an empty string; the delivered text must "
+        f"stay the voice source (got {spoken!r})"
+    )
+
+
+if __name__ == "__main__":
+    failed = 0
+    total = 0
+    for name, func in list(globals().items()):
+        if not name.startswith("test_"):
+            continue
+        total += 1
+        try:
+            func()
+            print(f"  PASS  {name}")
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"  FAIL  {name}: {exc}")
+    print(f"\nTwo-stream regression: {total - failed}/{total} passed, {failed} failures")
+    raise SystemExit(1 if failed else 0)

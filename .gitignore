@@ -14,4 +14,10 @@ build/
 .DS_Store
 Thumbs.db
 data/
-tests/
+# `tests/` is deliberately NOT ignored. AGENTS.md calls these suites the gate, so
+# a "green" claim has to be reproducible from a checkout. It used to be ignored
+# here, which is how a suite that could not even import (it referenced helpers
+# that only existed in a rolled-back experiment) went unnoticed while "all suites
+# green" was being reported.
+tests/_ref_main_v180.py
+tests/__pycache__/

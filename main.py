@@ -601,21 +601,81 @@ class TextVoiceLangSplit(Star):
 
         logger.info("[text_voice_lang_split] Voice appended to result chain")
 
+    @filter.on_waiting_llm_request()
+    async def on_waiting_llm_request(self, event: AstrMessageEvent):
+        """Install the streaming wrapper before the reply starts streaming.
+
+        AstrBot 4.30 dispatches `OnLLMRequestEvent` from the background turn task
+        (`astrbot/core/agent/runtime.py:445` -> `main_agent/builder.py:234-243`),
+        so `on_llm_request` can run AFTER `RespondStage` already resolved and
+        invoked `event.send_streaming` (`respond/stage.py:301`). The log shows
+        exactly that on 2026-12-03: `Prepare to send` at 23:33:08, this plugin's
+        `on_llm_request` at 23:33:11, tool call at 23:33:20 — all one event.
+
+        Rebinding an attribute cannot wrap a coroutine that is already running,
+        so the wrapper never ran and the turn was silent. This hook is dispatched
+        at `astrbot/core/agent_input.py:433` inside `prepare_agent_input`, called
+        from `internal.py:133` — strictly before `set_result`/`yield` at
+        `internal.py:192-198`, hence strictly before the platform call.
+
+        Returns None and never stops the event on purpose: `call_event_hook`
+        discards handler return values and reports "stopped" as
+        `event.is_stopped()` (`context_utils.py:189`), and `agent_input.py:433`
+        treats a truthy result as "reject this input". So the hazard is
+        `stop_event()`, not the return value — and a handler that stopped the
+        event here would silently drop the user's message.
+        """
+        self._ensure_stream_patch(event)
+        return None
+
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req):
         self._reset_turn_state(event)
         # Capture before the streaming-patch guard: the guard returns early on
         # later calls, and the snapshot must exist for every voice path.
         await self._capture_translation_context(event, req)
+        # Additive, not a replacement: runtimes that only dispatch
+        # OnLLMRequestEvent (dify/coze/dashscope/deerflow, `third_party.py:353`)
+        # never see the waiting hook but still stream through RespondStage.
+        self._ensure_stream_patch(event)
+
+    def _ensure_stream_patch(self, event: AstrMessageEvent) -> None:
+        """Wrap `event.send_streaming` exactly once per turn.
+
+        Idempotent because one event can reach `prepare_agent_input` twice
+        (`process_stage/stage.py:118-120` continues into the same sub-stage that
+        runs it again at `:154-156`); a second wrap would voice and deliver the
+        turn twice.
+
+        The per-call `delivered` list below lives inside `_patched`, not on the
+        event, so reusing an event object across turns is safe.
+        """
         if getattr(event, "_tvls_stream_patched", False):
             return
         original = event.send_streaming
+        logger.info(
+            "[text_voice_lang_split] Streaming wrapper installed (send_streaming "
+            f"is now wrapped; umo={event.unified_msg_origin})"
+        )
 
         async def _patched(stream, *args, **kwargs):
             stream_ok = False
             delivered: list[str] = []
             swallowed = False
             dropped_repeat = False
+            # One line per streamed turn: proves in astrbot.log that the wrapper
+            # actually ran. Installation alone is not evidence — on 4.30 the old
+            # install point was reached too late for the platform call, and only
+            # this line can tell "installed" apart from "invoked".
+            #
+            # Deliberately does NOT log the voice flag here: at entry the model
+            # has not called `tvls_send_voice` yet, so it is always False on a
+            # real voiced turn. The final flag is logged after the stream, where
+            # it is meaningful.
+            logger.info(
+                "[text_voice_lang_split] Streaming wrapper running "
+                f"(umo={event.unified_msg_origin})"
+            )
 
             async def _filtered(inner):
                 """Filter what the platform receives during a streamed turn.
@@ -715,6 +775,17 @@ class TextVoiceLangSplit(Star):
                 await original(_filtered(stream), *args, **kwargs)
                 stream_ok = True
             finally:
+                # Observed AFTER the stream, where it is meaningful: the tool may
+                # have recorded the request while the stream was running, so this
+                # is the value the follow-up below will actually decide on.
+                logger.info(
+                    "[text_voice_lang_split] Streaming wrapper finished "
+                    f"(stream_ok={stream_ok}, "
+                    f"voice_requested="
+                    f"{bool(event.get_extra('_tvls_voice_requested', False))}, "
+                    f"delivered_chars={len(''.join(delivered).strip())}, "
+                    f"umo={event.unified_msg_origin})"
+                )
                 if swallowed or dropped_repeat:
                     # Whatever on_llm_response seeded is either the error text or
                     # the repeat that was just dropped: voice exactly what the
