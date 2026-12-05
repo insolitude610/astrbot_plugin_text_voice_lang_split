@@ -180,9 +180,26 @@ def drive(
     return asyncio.run(_run())
 
 
-def _turn(*, text_a, text_b=None, voice_requested=True, tool_step_had_text=False):
+def _turn(
+    *,
+    text_a,
+    text_b=None,
+    voice_requested=True,
+    tool_step_had_text=False,
+    seeded_voice_text=None,
+):
+    """Drive one turn through the installed wrapper.
+
+    `seeded_voice_text` models `on_llm_response`, which seeds
+    `_streaming_texts[umo]` with the turn's final response before the stream
+    exhausts. Without it a fixture cannot represent "the wrapper dropped its own
+    segment but the turn still has text to voice" — the case the preservation
+    test needs.
+    """
     plugin = build_plugin()
     event = FakeEvent()
+    if seeded_voice_text is not None:
+        plugin._streaming_texts[event.unified_msg_origin] = seeded_voice_text
     prepare(event, plugin)
     follow_up = drive(
         event,
@@ -246,14 +263,33 @@ def test_wrapper_runs_the_voice_follow_up_once_for_the_turn():
     )
 
 
-# ── defect 2: a restatement after the tool must not reach the user ──────────
+# ── defect 2: what the delivery layer can and cannot do about a restatement ──
 
 
-def test_post_tool_restatement_is_dropped():
-    """The 12-03 duplicate shape: same turn, tool step had text, model restates.
+def test_measured_paraphrase_duplicate_is_NOT_dropped_and_that_is_expected():
+    """The measured duplicate pair is a PARAPHRASE, and the delivery layer
+    deliberately does not drop it.
 
-    EXPECTED TO FAIL until the restatement suppressor is implemented in the
-    streaming delivery path (see module docstring).
+    This replaces an earlier version of this test that asserted the opposite and
+    therefore failed forever. The measured data says a suppressor here cannot
+    work:
+
+      * equality / prefix rules drop 0 of the 6 real duplicates
+        (their shared heads are 4, 4, 1, 18, 3, 5 characters);
+      * a similarity rule low enough to catch them (>= 0.382) also drops
+        legitimate replies — 3 of 52 measured legitimate pairs score at or
+        above that floor, and the most similar legitimate pair (0.411) is
+        ABOVE the lowest real duplicate (0.382).
+
+    So a green "dropped the paraphrase" assertion could only be achieved by
+    deleting text the user may have needed. The plugin accepts the duplicate
+    and documents it instead. Prevention has to happen earlier: either in the
+    protocol (call-first, so the reply lands in the final tool-free step) or in
+    the framework (stop converting an ordered-silence empty completion into a
+    provider fallback).
+
+    What this test DOES pin: the duplicate reaches the user unmodified, i.e. the
+    plugin never silently truncates it.
     """
     event, _ = _turn(
         text_a=_DUP_A,
@@ -261,8 +297,9 @@ def test_post_tool_restatement_is_dropped():
         voice_requested=True,
         tool_step_had_text=True,
     )
-    assert _texts(event) == [_DUP_A], (
-        f"the restatement reached the user: {event.received!r}"
+    assert _texts(event) == [_DUP_A, _DUP_B], (
+        "the duplicate should pass through intact; truncating it would mean the "
+        f"plugin deleted user-visible text (got {event.received!r})"
     )
 
 
@@ -271,6 +308,7 @@ def test_legitimate_intro_then_answer_survives():
 
     `_NEW_B` scores 0.640 against `_NEW_A` while the measured duplicate scores
     0.619, so a similarity threshold tuned to drop the duplicate would eat this.
+    This is the counterexample that forbids a fuzzy suppressor.
     """
     event, _ = _turn(
         text_a=_NEW_A,
@@ -300,16 +338,22 @@ def test_healthy_turn_keeps_both_segments():
 def test_voice_text_survives_a_dropped_post_tool_segment():
     """Dropping the restatement must not leave the turn mute.
 
-    If the dropped segment is the only text the wrapper accumulated, the
-    follow-up is called with an empty string and the voice gate refuses it
-    (voice_utils.voice_gate_text -> "empty"), converting a duplicate into
-    silence. The turn's delivered text must remain the voice source.
+    Production seeds `_streaming_texts[umo]` from `on_llm_response` before the
+    stream exhausts. If the wrapper then drops its own whole segment, the naive
+    "replace with what I forwarded" logic pops the seeded text and the follow-up
+    is called with an empty string — the voice gate refuses it
+    (`voice_utils.voice_gate_text` -> "empty"), converting a duplicate into
+    silence. Silence is a worse user-visible outcome than the duplicate.
+
+    This pins the preservation rule: a drop may never EMPTY the voice source.
     """
     event, follow_up = _turn(
         text_a=_DUP_A,
         text_b=_DUP_B,
         voice_requested=True,
         tool_step_had_text=True,
+        # What on_llm_response would have seeded for this turn.
+        seeded_voice_text=_DUP_A,
     )
     assert follow_up.await_count == 1
     args = follow_up.await_args

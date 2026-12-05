@@ -806,11 +806,25 @@ class TextVoiceLangSplit(Star):
                     # Whatever on_llm_response seeded is either the error text or
                     # the repeat that was just dropped: voice exactly what the
                     # user actually read.
+                    #
+                    # Never LET A DROP EMPTY THE VOICE SOURCE. If this stream
+                    # forwarded nothing (the whole segment was held and dropped)
+                    # but the turn already has text, keep that text: popping it
+                    # would turn "the duplicate was suppressed" into "the turn
+                    # went silent", which is a worse user-visible outcome than
+                    # the duplicate itself.
                     text = "".join(delivered).strip()
                     if text:
                         self._streaming_texts[event.unified_msg_origin] = text
-                    else:
+                    elif not self._streaming_texts.get(event.unified_msg_origin):
                         self._streaming_texts.pop(event.unified_msg_origin, None)
+                    else:
+                        logger.info(
+                            "[text_voice_lang_split] Kept the turn's existing "
+                            "voice text: this stream contributed nothing (its "
+                            "whole segment was dropped), but the turn already "
+                            "has text the user received"
+                        )
                 await voice_utils.send_streaming_follow_up(
                     self.context,
                     self.config,
