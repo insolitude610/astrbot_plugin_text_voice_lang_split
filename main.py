@@ -272,6 +272,7 @@ class TextVoiceLangSplit(Star):
             "_tvls_final_seen",
             "_tvls_voice_requested",
             "_tvls_deferred_voice_sent",
+            "_tvls_text_seen",
         ):
             event.set_extra(key, None)
 
@@ -754,6 +755,21 @@ class TextVoiceLangSplit(Star):
 
                     if piece.strip():
                         delivered.append(piece)
+                        # Record that the turn has already emitted text. The
+                        # voice tool reads this the moment it is called (it runs
+                        # while this generator is still being consumed), which
+                        # makes "the reply was written BEFORE the tool call"
+                        # observable at runtime. Measured on conversation 54,
+                        # that ordering is the duplicate condition: 6/6 recall
+                        # and 0/42 false positives (write-first text-before-tool
+                        # 6/6 duplicated; text-after-tool 0/35; call-first 0/7).
+                        # It is also the ONLY reliable signal here —
+                        # `show_tool_use_status=false` means
+                        # `agent_output.py:296` never yields a `break` and `:302`
+                        # never sends a `tool_call` chain, and `MessageCompleted`
+                        # yields an empty chain on streaming turns
+                        # (`agent_output.py:273-279`).
+                        event.set_extra("_tvls_text_seen", True)
                     yield chain
 
                 if held:
