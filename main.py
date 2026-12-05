@@ -107,6 +107,27 @@ def _chain_components(chain) -> list:
         return []
 
 
+_ERROR_TEXT_RE = re.compile(
+    r"(?:LLM\s*响应错误|Error occurred during AI execution|"
+    r"All chat models failed|All available chat models are unavailable|"
+    r"No messages remain for the LLM request|"
+    r"completion has no usable output)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_error_text(text: str) -> bool:
+    """True when `text` is (or contains) a framework error message.
+
+    The voice must never read an error aloud: the user should read a failure,
+    not hear it in the character's voice. `_FAMILY_TAIL_RE` covers only the two
+    BENIGN empty-output texts; this guard is broader on purpose, because the
+    voice source is built from whatever the stream delivered, and a real failure
+    (e.g. `APITimeoutError`) is delivered too.
+    """
+    return bool(_ERROR_TEXT_RE.search(text or ""))
+
+
 def _is_benign_empty_tail(chain) -> bool:
     """True only when the WHOLE chain is exactly a "the model stayed silent" tail.
 
@@ -156,6 +177,35 @@ def _should_swallow_empty_tail(chain, *, voice_requested: bool, delivered_text) 
     if not str(delivered_text or "").strip():
         return False
     return _is_benign_empty_tail(chain)
+
+
+def _is_redundant_tail(piece: str, pending: str, delivered: str) -> bool:
+    """Is this chunk pure repetition of text the user has already read?
+
+    The only shape accepted here is one that cannot lose information: the
+    candidate (`pending + piece`) must be a SUFFIX of `delivered`, i.e. it adds
+    zero new characters and merely re-states the end of the reply the user
+    already received.
+
+    Real case this exists for (2026-12-05 14:26): the model wrote its reply in
+    the tool-calling step, the following ordered-silence step produced an empty
+    completion, the framework retried against a fallback provider, and that
+    provider emitted only `"喵~"` — a suffix of the reply already shown.
+
+    Deliberately does NOT try to catch paraphrases. The 6 real duplicates
+    measured on 2026-12-03 diverge from the original at character 1..18 and are
+    not suffixes; separating those from a legitimate follow-up is impossible
+    here because the similarity ranges overlap (lowest real duplicate 0.382 vs
+    most similar legitimate pair 0.411). Guessing there would delete text the
+    user may have needed.
+    """
+    candidate = f"{pending}{piece}".strip()
+    base = delivered.strip()
+    if not candidate or not base:
+        return False
+    if len(candidate) > len(base):
+        return False
+    return base.endswith(candidate)
 
 
 def _collapse_verbatim_repeat(text: str) -> str:
@@ -733,14 +783,30 @@ class TextVoiceLangSplit(Star):
 
                     piece = _chain_plain_text(chain)
                     already = "".join(delivered).strip()
+                    pending = "".join(held_piece for _, held_piece in held)
                     looks_like_repeat = (
                         bool(piece.strip())
                         and bool(already)
                         and bool(event.get_extra("_tvls_voice_requested", False))
-                        and already.startswith(
-                            (
-                                "".join(held_piece for _, held_piece in held) + piece
-                            ).strip()
+                        and (
+                            # (a) still replaying the same prefix: keep holding.
+                            already.startswith((pending + piece).strip())
+                            # (b) the tail of what was already delivered, verbatim.
+                            #     This is the 2026-12-05 14:26 shape: the
+                            #     ordered-silence/fallback step re-emitted "喵~",
+                            #     which is a suffix of the reply the user already
+                            #     read. A suffix introduces no new characters, so
+                            #     dropping it cannot lose information.
+                            #
+                            #     Deliberately narrow: paraphrases are NOT
+                            #     covered (the 6 measured 12-03 duplicates share
+                            #     only 4,4,1,18,3,5 leading chars and no suffix),
+                            #     because separating them from a legitimate
+                            #     follow-up is impossible at this layer —
+                            #     similarity ranges overlap (lowest real
+                            #     duplicate 0.382 vs most similar legitimate
+                            #     pair 0.411).
+                            or _is_redundant_tail(piece, pending, already)
                         )
                     )
                     if looks_like_repeat:
@@ -774,11 +840,23 @@ class TextVoiceLangSplit(Star):
 
                 if held:
                     repeat_text = "".join(held_piece for _, held_piece in held)
-                    if repeat_text.strip() == "".join(delivered).strip():
+                    base = "".join(delivered).strip()
+                    if repeat_text.strip() == base:
                         dropped_repeat = True
                         logger.info(
                             "[text_voice_lang_split] Dropped the reply the model "
                             "re-emitted after the voice tool; the user already read it"
+                        )
+                    elif _is_redundant_tail(repeat_text, "", base):
+                        # The held text is the TAIL of what the user already read
+                        # (the 2026-12-05 14:26 "喵~" shape). It adds no new
+                        # characters, so dropping it cannot lose information.
+                        dropped_repeat = True
+                        logger.info(
+                            "[text_voice_lang_split] Dropped a redundant tail the "
+                            "model re-emitted after the voice tool "
+                            f"({len(repeat_text.strip())} chars, already the end "
+                            "of the delivered reply); the user already read it"
                         )
                     else:
                         while held:
@@ -802,29 +880,58 @@ class TextVoiceLangSplit(Star):
                     f"delivered_chars={len(''.join(delivered).strip())}, "
                     f"umo={event.unified_msg_origin})"
                 )
-                if swallowed or dropped_repeat:
-                    # Whatever on_llm_response seeded is either the error text or
-                    # the repeat that was just dropped: voice exactly what the
-                    # user actually read.
-                    #
-                    # Never LET A DROP EMPTY THE VOICE SOURCE. If this stream
-                    # forwarded nothing (the whole segment was held and dropped)
-                    # but the turn already has text, keep that text: popping it
-                    # would turn "the duplicate was suppressed" into "the turn
-                    # went silent", which is a worse user-visible outcome than
-                    # the duplicate itself.
-                    text = "".join(delivered).strip()
-                    if text:
-                        self._streaming_texts[event.unified_msg_origin] = text
-                    elif not self._streaming_texts.get(event.unified_msg_origin):
-                        self._streaming_texts.pop(event.unified_msg_origin, None)
-                    else:
+                # The wrapper is the authority for what the user actually
+                # received, so its accumulated text must WIN over whatever
+                # `on_llm_response` seeded — not only when a chunk was dropped.
+                #
+                # Real failure this fixes (2026-12-05 14:26): the model wrote a
+                # 36-char reply in the tool step, then the ordered-silence step
+                # produced an empty completion, the framework switched to a
+                # fallback provider, and that fallback emitted only "喵~". So
+                # `on_llm_response` fired with a 1-effective-char text, the
+                # wrapper delivered 38 chars, and because neither `swallowed`
+                # nor `dropped_repeat` was set the seed survived. The voice gate
+                # then saw "empty: 1/98 chars" and dropped the voice for a turn
+                # whose text was fully delivered.
+                #
+                # A SHORTER seed is exactly how that happens, so prefer the
+                # wrapper's text whenever it forwarded anything. When it
+                # forwarded nothing (the whole segment was held and dropped),
+                # keep the existing seed instead of popping it — a pop would
+                # turn "the duplicate was suppressed" into "the turn went
+                # silent", which is worse than the duplicate.
+                forwarded = "".join(delivered).strip()
+                seeded = str(
+                    self._streaming_texts.get(event.unified_msg_origin) or ""
+                ).strip()
+                # Never voice an error. `forwarded` is whatever the stream
+                # delivered, and a real failure (`APITimeoutError` etc.) is
+                # delivered too — reading it aloud in the character's voice is
+                # wrong, and the user can already read it.
+                if forwarded and _looks_like_error_text(forwarded):
+                    logger.info(
+                        "[text_voice_lang_split] Not voicing this turn: the "
+                        "delivered text is a failure message, not a reply"
+                    )
+                    forwarded = ""
+                if forwarded:
+                    if forwarded != seeded:
                         logger.info(
-                            "[text_voice_lang_split] Kept the turn's existing "
-                            "voice text: this stream contributed nothing (its "
-                            "whole segment was dropped), but the turn already "
-                            "has text the user received"
+                            "[text_voice_lang_split] Voice text from the delivered "
+                            f"stream ({len(forwarded)} chars) rather than the "
+                            f"on_llm_response seed ({len(seeded)} chars): the "
+                            "stream is what the user actually received"
                         )
+                    self._streaming_texts[event.unified_msg_origin] = forwarded
+                elif seeded:
+                    logger.info(
+                        "[text_voice_lang_split] Kept the turn's existing voice "
+                        "text: this stream contributed nothing (its whole segment "
+                        "was dropped), but the turn already has text the user "
+                        "received"
+                    )
+                else:
+                    self._streaming_texts.pop(event.unified_msg_origin, None)
                 await voice_utils.send_streaming_follow_up(
                     self.context,
                     self.config,
