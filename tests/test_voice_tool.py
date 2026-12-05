@@ -260,14 +260,23 @@ def test_call_refuses_when_global_tts_is_disabled():
     assert event.get_extra("_tvls_voice_requested") is None
 
 
-def test_call_services_the_voice_when_text_was_already_delivered():
-    """Streaming platforms send the text BEFORE the tool runs.
+def test_call_only_records_when_text_was_already_delivered():
+    """The tool NEVER services the voice itself — even if text shipped first.
 
-    qq_official prepares the stream while the model is still deciding; the tool
-    call lands ~19 s later. `send_streaming_follow_up` has already finished and
-    will never run again, so the only way this turn gets a voice is for the tool
-    to service it. Refusing here is what produced "15 tool calls, 0 voices" on
-    2026-12-03.
+    This case used to assert the opposite. It was written during the 2026-12-03
+    investigation on a FALSE premise: "`send_streaming_follow_up` has already
+    finished and will never run again, so only the tool can service this turn".
+    That premise does not hold:
+
+      * on AstrBot 4.30 a whole turn is ONE `send_streaming` call, and the tool
+        runs WHILE that stream is still being consumed (2026-12-05 13:17:
+        wrapper running 13:17:01, tool 13:17:22, wrapper finished 13:17:31);
+      * the follow-up therefore runs after the turn, exactly once, and it is the
+        only path that ever produced audio here (67/67 "Voice ready" lines).
+
+    AGENTS.md invariant 1/5 says the tool answers a REQUEST and the turn-end
+    service owns delivery. Asserting the tool services would re-introduce the
+    "tool withholds the voice" failure mode the 2026-12-03 run produced.
     """
     plugin = _plugin(tts_max_chars=999)
     tool = _tool(plugin)
@@ -280,31 +289,33 @@ def test_call_services_the_voice_when_text_was_already_delivered():
     ):
         result = _call(tool, event)
 
-    plugin._maybe_send_turn_voice.assert_awaited_once()
-    assert "already delivered" in result
-    assert "Write nothing further" in result
+    plugin._maybe_send_turn_voice.assert_not_awaited()
+    assert event.get_extra("_tvls_voice_requested") is True
+    assert "Voice request recorded" in result
 
 
-def test_call_sets_the_request_flag_before_servicing():
-    """The service gate requires `_tvls_voice_requested`; it must be set first."""
+def test_call_sets_the_request_flag_before_any_service_could_run():
+    """`_tvls_voice_requested` must be set by the time the tool returns.
+
+    The streaming follow-up reads it at the END of the turn, so the flag has to
+    be in place before the tool returns — not before some in-tool service (there
+    is none).
+    """
     plugin = _plugin(tts_max_chars=999)
     tool = _tool(plugin)
     event = MockEvent()
     event.set_extra("_tvls_pipeline_delivered", ["短回复喵~"])
-    seen_at_service = {}
-
-    async def _capture(ev):
-        seen_at_service["flag"] = ev.get_extra("_tvls_voice_requested")
-
-    plugin._maybe_send_turn_voice = _capture
 
     with patch(TTS_PATCH, new=AsyncMock(return_value=True)), patch(
         TOGGLE_PATCH, new=AsyncMock(return_value=True)
     ):
         _call(tool, event)
 
-    assert seen_at_service.get("flag") is True, (
-        "_maybe_send_turn_voice returns early unless the request flag is set"
+    assert event.get_extra("_tvls_voice_requested") is True, (
+        "the streaming follow-up returns early unless this flag is set"
+    )
+    assert not event.get_extra("_tvls_deferred_voice_sent", False), (
+        "the tool must not consume the turn's single voice attempt"
     )
 
 
@@ -391,26 +402,38 @@ def test_queued_text_says_the_system_delivers_the_voice():
     assert "when it can" in lowered
 
 
-def test_the_tool_description_uses_call_first_ordering():
-    """The reply follows the tool call, because the pre-tool message duplicated.
+def test_the_tool_description_pins_the_shipped_write_first_ordering():
+    """Pins what production actually ships: write the reply, then call.
 
-    This replaces the v1.13.4 assertion that pinned "write first, then call".
-    That ordering put the reply in the step that still had a tool call pending,
-    so the framework always ran one more step; whichever way the model ended
-    that step (text or silence) produced a second copy. Call-first puts the
-    reply in the final, tool-free step instead.
+    This case previously asserted the OPPOSITE (call-first). That design was
+    never committed -- it existed only as a temporary 2026-12-03 edit, which is
+    why `git log -S "Now write your reply"` finds nothing while the store still
+    holds its wording. The test was therefore asserting an unshipped contract,
+    and it failed on every run.
+
+    Call-first DOES look promising: with the reply written after the tool result
+    the turn has one text and cannot duplicate. Measured on conversation 54:
+    write-first with the reply BEFORE the tool 6/6 duplicated, write-first with
+    the reply AFTER the tool 0/35, call-first 0/7. But it is model-visible
+    prompt text, AGENTS.md:76-84 records that item 4 is deliberately unchanged
+    because the blame-split experiment held `tools` constant, and flipping it
+    would also weaken the tool's over-long refusal (`voice_tool.py:181-194`).
+
+    So: pin the shipped wording here, and treat call-first as a candidate that
+    needs a real-machine A/B before it can be asserted. When that ships, this
+    test flips with it -- deliberately, in the same commit.
     """
     description = build_description(98)
-    # The template is hard-wrapped, so compare on normalized whitespace.
     flat = " ".join(description.split())
-    assert "Call this tool ONCE, first, before you write anything" in flat
-    assert "in the message that FOLLOWS the tool result" in flat
-    # The old ordering must be gone, or the model gets both instructions.
-    assert "Write your complete reply first" not in flat
-    assert "After the tool result, output no further text" not in flat
-    # ... and it must still forbid promising a voice.
+    # What ships today (tools/voice_tool.py:_CALL_PROTOCOL item 1).
+    assert "Write your complete reply first, then call this tool once" in flat
+    # The description must still forbid promising a voice.
     assert "Never tell the user a voice is coming" in flat
     assert "never apologise for a voice that was not sent" in flat.lower()
+    # The result texts must never order silence: v1.13.3 did, and upstream
+    # providers turned that instruction into an empty completion.
+    for phrase in _FORBIDDEN_RESULT_PHRASES:
+        assert phrase not in _QUEUED.lower()
 
 
 # ── runner ──────────────────────────────────────────────────────────
