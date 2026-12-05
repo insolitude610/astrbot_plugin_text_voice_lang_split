@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.13.10
+
+- **修复：正文尾部被重复一遍，且同一轮语音丢失。** 2026-12-05 14:26 实机复现（会话 54，seq 349-352）：模型在工具步写了 36 字正文 A，随后「顺序沉默」步产生空完成，框架切到 fallback provider，替补模型只吐出 `"喵~"`——而 `"喵~"` 是 A 的**后缀**。用户看到「正文 + 多一个喵~」，同时没有语音（`Streaming voice skipped (empty: 1/98 chars)`，而包装器实际投递了 38 字）。两个独立缺陷：
+  - **尾部冗余**：新增 `_is_redundant_tail(piece, pending, delivered)`，只接受「候选文本是已投递文本的**后缀**」这一不会丢信息的形态（新增字符数为 0）；流末 `held` 释放逻辑原本只丢弃完全相等，现在也丢这种后缀形态。**刻意不扩展到措辞重述**——12-03 实测的 6 个重复对在第 1~18 字就分岔、不构成后缀，而区分它们与合法后续在本层不可能（相似度区间重叠：最低真实重复 0.382，最相似合法对 0.411）。该限制继续明确记录，不猜。
+  - **语音源被短文本抢占**：`_streaming_texts[umo]` 由 `on_llm_response` 播种，这一轮播进去的是 fallback 的 1 字有效文本；而包装器自己的累积**只在 `swallowed or dropped_repeat` 时**才覆盖它。两个标志都为 False，于是 1 字种子赢了用户真正收到的 38 字，语音门槛按 `empty` 拒绝。改为：包装器投递过任何内容时就以它为准（它才是用户实际收到的），投递为空时仍保留原种子而不是 `pop`。
+- **修复：绝不把错误信息朗读出来。** 上面的改动扩大了语音源的范围，`test_smoke` 当场抓到风险——真实失败（`APITimeoutError` 等）也是「投递的文本」，会进入语音源被角色音读出。新增 `_looks_like_error_text`，把这类文本从语音源剔除（用户仍能读到错误）。
+- **测试**：新增 `tests/test_redundant_tail.py`（10/10），钉住两个缺陷与「合法后续必须保留」的反例。并做了**对照组**：在 HEAD worktree（`80b0db7`）上同一组断言为 **0/2**（尾部到达用户、语音源 2 字而非 36 字），修复后 **2/2**——只在修复后变绿的断言才算证据。全量 14 套、0 失败。
+
 ## v1.13.9
 
 - **修复（核心）：流式语音在 AstrBot 4.30 上从未发出过。** 4.30 把 `OnLLMRequestEvent` 移入后台 turn 任务（`agent/runtime.py:445` 的 `asyncio.create_task(execute())`，经 `main_agent/builder.py:234-243` 派发），于是 `on_llm_request` 可能在 `RespondStage` **已经调用** `event.send_streaming`（`respond/stage.py:301`）之后才运行。给一个已启动的协程重新绑定属性无法包装它，`_patched` 包装器因此从未执行——而它是本机唯一产出过音频的路径。实测日志（同一 `id(event)=2682010054880`）：`Prepare to send` 23:33:08.214 → `on_llm_request` 23:33:11.321 → 工具调用 23:33:20.962；`Streaming: translating` 在 12-03 的 19 次语音回合中出现 **0 次**，在 11-26..12-02 的 71 次中出现 **71 次**。改为从 `@filter.on_waiting_llm_request()` 安装（派发于 `agent_input.py:433`，由 `internal.py:133` 的 `prepare_agent_input` 调用，严格早于 `internal.py:192-198` 的 `set_result`/`yield`，因此严格早于 `respond/stage.py:301`）。安装点**增加而非搬移**：`on_llm_request` 里保留一份，因为 dify/coze/dashscope/deerflow 只派发 `OnLLMRequestEvent`（`third_party.py:353`）却同样走流式。安装经 `_tvls_stream_patched` 幂等，避免 `prepare_agent_input` 被调用两次时重复包装。等待钩子返回 `None` 且绝不 `stop_event()`——`agent_input.py:433` 把真值视为「拒绝此输入」，会让用户消息被静默丢弃。
