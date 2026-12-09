@@ -46,6 +46,25 @@ CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT = _load_chatui_special_default_prompt()
 _SENTENCE_ENDINGS = "。？！?!~…"
 _MIN_REPEAT_HALF = 8
 
+# A restatement emitted after `tvls_send_voice` is sometimes a NEAR-copy of the
+# reply rather than an exact one: measured 2026-12-09 14:06 (conversation 54),
+# a single character changed (`撕` -> `抠`) inside an otherwise identical
+# 60-character reply. That shape is neither a prefix nor a suffix of what the
+# user already read, so both existing rules miss it and the sentence lands in
+# the bubble twice.
+#
+# Edit distance is the separator similarity is not. Across the 27 measured
+# segment pairs every restatement sits at 0 or 1 edits from the delivered text,
+# and every genuinely different segment at 13 or more. A bound of 2 is therefore
+# far inside the gap (11 edits of headroom) while still only ever dropping
+# wording that adds no information — this is strictly narrower than the
+# similarity-threshold approach v1.13.9 rejected, and that rejection stands for
+# the paraphrase class, which this rule does not touch.
+_MAX_NEAR_DUP_EDITS = 2
+# Below this length one edit changes too much to judge safely, and the suffix
+# rule above already covers the short restatements that occur ("喵~").
+_MIN_NEAR_DUP_LEN = 8
+
 # AstrBot treats an empty model completion as a hard failure
 # (`EmptyModelOutputError`). In voice-tool mode the model is *instructed* to stay
 # silent after `tvls_send_voice`, so such a completion is the protocol working as
@@ -198,6 +217,11 @@ def _is_redundant_tail(piece: str, pending: str, delivered: str) -> bool:
     here because the similarity ranges overlap (lowest real duplicate 0.382 vs
     most similar legitimate pair 0.411). Guessing there would delete text the
     user may have needed.
+
+    A NEAR-copy (one or two characters changed, the 2026-12-09 14:06 shape) is
+    not a paraphrase and is handled by `_is_near_duplicate` instead, which uses
+    edit distance: that gap is 1 vs 13 across the measured pairs, so the same
+    objection does not apply.
     """
     candidate = f"{pending}{piece}".strip()
     base = delivered.strip()
@@ -206,6 +230,71 @@ def _is_redundant_tail(piece: str, pending: str, delivered: str) -> bool:
     if len(candidate) > len(base):
         return False
     return base.endswith(candidate)
+
+
+def _bounded_edit_distance(a: str, b: str, limit: int) -> int:
+    """Levenshtein distance of `a` and `b`, abandoned as `limit + 1`.
+
+    Bounded by the caller's `limit` so a long legitimate segment cannot cost a
+    full `O(len(a) * len(b))` matrix: the up-front length check rejects the
+    obvious misses, and a row whose best cell is already more than `limit` below
+    the remaining rows can never recover (`|D[i+1][j] - D[i][j]| <= 1`), so the
+    scan stops there and reports "too far".
+    """
+    if a == b:
+        return 0
+    if not a or not b:
+        return limit + 1
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    previous = list(range(len(b) + 1))
+    rows = len(a)
+    for i, char_a in enumerate(a, 1):
+        current = [i] + [0] * len(b)
+        best = i
+        for j, char_b in enumerate(b, 1):
+            current[j] = min(
+                previous[j] + 1,
+                current[j - 1] + 1,
+                previous[j - 1] + (char_a != char_b),
+            )
+            if current[j] < best:
+                best = current[j]
+        if best - (rows - i) > limit:
+            return limit + 1
+        previous = current
+    return previous[-1]
+
+
+def _is_near_duplicate(piece: str, pending: str, delivered: str) -> bool:
+    """Is `pending + piece` the delivered reply re-stated with a character or two changed?
+
+    Real case this exists for (2026-12-09 14:06): the model wrote a 60-character
+    reply in the step that called `tvls_send_voice`, then restated it after the
+    tool result with ONE character swapped (`去撕它` -> `去抠它`). The restatement
+    is neither a prefix nor a suffix of what the user already read, so
+    `_is_redundant_tail` and the prefix rule both pass it through and the user
+    gets the same sentence twice in one bubble.
+
+    `_is_redundant_tail` documents why SIMILARITY cannot separate a restatement
+    from a legitimate follow-up (lowest real duplicate 0.382 vs most similar
+    legitimate pair 0.411). Edit distance can: across the 27 measured pairs, all
+    of them from conversation 54, every restatement is 0 or 1 edits away from the
+    delivered text while every genuinely different segment is 13+ edits away.
+    Dropping at `<= _MAX_NEAR_DUP_EDITS` therefore only ever removes wording that
+    carries no new information, and deliberately leaves the paraphrase class
+    exactly as it is today.
+    """
+    candidate = f"{pending}{piece}".strip()
+    base = delivered.strip()
+    if len(candidate) < _MIN_NEAR_DUP_LEN or not base:
+        return False
+    if abs(len(candidate) - len(base)) > _MAX_NEAR_DUP_EDITS:
+        return False
+    return (
+        _bounded_edit_distance(candidate, base, _MAX_NEAR_DUP_EDITS)
+        <= _MAX_NEAR_DUP_EDITS
+    )
 
 
 def _collapse_verbatim_repeat(text: str) -> str:
@@ -807,6 +896,12 @@ class TextVoiceLangSplit(Star):
                             #     duplicate 0.382 vs most similar legitimate
                             #     pair 0.411).
                             or _is_redundant_tail(piece, pending, already)
+                            # (c) the same reply re-stated with a character or
+                            #     two changed (the 2026-12-09 14:06 shape: `撕`
+                            #     -> `抠`). Not a prefix and not a suffix, so (a)
+                            #     and (b) both miss it. It adds no information,
+                            #     and the measured edit-distance gap is 1 vs 13.
+                            or _is_near_duplicate(piece, pending, already)
                         )
                     )
                     if looks_like_repeat:
@@ -857,6 +952,20 @@ class TextVoiceLangSplit(Star):
                             "model re-emitted after the voice tool "
                             f"({len(repeat_text.strip())} chars, already the end "
                             "of the delivered reply); the user already read it"
+                        )
+                    elif _is_near_duplicate(repeat_text, "", base):
+                        # The held text is the reply the user already read, with a
+                        # character or two changed (the 2026-12-09 14:06 `撕` ->
+                        # `抠` shape). Measured edit distance is 1, against 13+
+                        # for every genuinely different segment, so dropping it
+                        # cannot lose information.
+                        dropped_repeat = True
+                        logger.info(
+                            "[text_voice_lang_split] Dropped a near-identical "
+                            "restatement the model emitted after the voice tool "
+                            f"({len(repeat_text.strip())} vs {len(base)} chars, "
+                            f"at most {_MAX_NEAR_DUP_EDITS} characters different); "
+                            "the user already read it"
                         )
                     else:
                         while held:

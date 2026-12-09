@@ -52,13 +52,14 @@ _HERE = Path(__file__).resolve()
 sys.path.insert(0, r"D:\AstrBotLauncher-0.1.5.5\AstrBot")
 sys.path.insert(0, str(_HERE.parents[2]))
 
-from astrbot.core.message.components import Plain  # noqa: E402
-from astrbot.core.message.message_event_result import MessageChain  # noqa: E402
-
 from astrbot_plugin_text_voice_lang_split import voice_utils  # noqa: E402
 from astrbot_plugin_text_voice_lang_split.main import (  # noqa: E402
     TextVoiceLangSplit,
+    _bounded_edit_distance,
 )
+
+from astrbot.core.message.components import Plain  # noqa: E402
+from astrbot.core.message.message_event_result import MessageChain  # noqa: E402
 
 # The real duplicate pair measured in conversation 54 on 2026-12-03.
 # difflib ratio 0.619 — a paraphrase, NOT a verbatim copy.
@@ -76,6 +77,19 @@ _NEW_B = "商场十点开门啦，主人现在去刚好喵~"
 # A second legitimate pair, deliberately high-overlap.
 _LONG_A = "主人稍等，我去查一下今天的天气喵~"
 _LONG_B = "查到了，今天下午有雨，主人记得带伞喵~"
+
+# The real NEAR-verbatim duplicate measured in conversation 54 on 2026-12-09
+# 14:06 (seq 1148/1150). One character differs (撕 -> 抠), edit distance 1,
+# difflib ratio 0.983. It is neither a prefix nor a suffix of A, which is why
+# the prefix/suffix rules missed it and the user read the sentence twice.
+_NEAR_A = (
+    "看着像是指甲边缘受挤压或者打机磕到了，导致甲板和肉肉有点轻微剥离进空气发白了，"
+    "主人千万别手欠去撕它，等长长剪掉就好啦喵~"
+)
+_NEAR_B = (
+    "看着像是指甲边缘受挤压或者打机磕到了，导致甲板和肉肉有点轻微剥离进空气发白了，"
+    "主人千万别手欠去抠它，等长长剪掉就好啦喵~"
+)
 
 _BREAK = MessageChain(chain=[], type="break")
 
@@ -214,6 +228,17 @@ def _texts(event: FakeEvent) -> list[str]:
     return [item for item in event.received if item != "<break>"]
 
 
+def _spoken_text(follow_up, event: FakeEvent) -> str:
+    """The text the turn-end follow-up would speak, from its recorded call."""
+    args = follow_up.await_args
+    assert args is not None, "send_streaming_follow_up was never awaited"
+    # The plugin passes the accumulated streaming text as a dict keyed by umo.
+    streaming_texts = args.args[4] if len(args.args) > 4 else None
+    if isinstance(streaming_texts, dict):
+        return streaming_texts.get(event.unified_msg_origin, "")
+    return ""
+
+
 # ── defect 1: the wrapper must be installed, and must run ───────────────────
 
 
@@ -303,6 +328,74 @@ def test_measured_paraphrase_duplicate_is_NOT_dropped_and_that_is_expected():
     )
 
 
+# ── the NEAR-verbatim restatement: the shape the delivery layer CAN drop ────
+#
+# v1.13.9 rejected a delivery-layer fix because a SIMILARITY threshold cannot
+# separate a restatement from a legitimate follow-up (0.382 vs 0.411). That
+# rejection stands for paraphrases. It does not apply to a near-copy: edit
+# distance across the 27 measured pairs is 0-1 for every restatement and 13+ for
+# every genuinely different segment. These tests pin the narrow rule.
+
+
+def test_near_verbatim_restatement_is_dropped():
+    """The 2026-12-09 duplicate: one changed character is still a duplicate.
+
+    Production evidence: `Streaming wrapper finished (delivered_chars=120)` for
+    a 60-character reply, i.e. both copies reached the user in one bubble.
+    """
+    event, _ = _turn(text_a=_NEAR_A, text_b=_NEAR_B, voice_requested=True)
+    assert _texts(event) == [_NEAR_A], (
+        "the near-verbatim restatement reached the user twice: "
+        f"{event.received!r}"
+    )
+
+
+def test_near_verbatim_drop_keeps_the_turn_voiced():
+    """Dropping the restatement must not leave the turn mute.
+
+    It also restores the voice: the duplicate pushed a 60-character reply over
+    the 98-character cap (`Streaming voice skipped (too_long: 118/98 chars)`),
+    so the fix is what makes the audio possible again.
+    """
+    event, follow_up = _turn(
+        text_a=_NEAR_A,
+        text_b=_NEAR_B,
+        voice_requested=True,
+        seeded_voice_text=_NEAR_A,
+    )
+    assert follow_up.await_count == 1
+    spoken = _spoken_text(follow_up, event)
+    assert spoken.strip() == _NEAR_A, (
+        "the voice source must be the reply the user actually read "
+        f"(got {spoken!r})"
+    )
+
+
+def test_three_changed_characters_are_not_treated_as_a_restatement():
+    """The rule is bounded at `_MAX_NEAR_DUP_EDITS`; 3 edits must pass through.
+
+    The measured gap is 1 vs 13, so 3 is still inside the safe margin — it is
+    not a measured shape, and this pins that the bound is a real bound rather
+    than "anything vaguely similar".
+    """
+    subtly_different = _NEAR_A.replace("指甲", "甲板").replace("轻微", "轻轻")
+    assert _bounded_edit_distance(_NEAR_A, subtly_different, 9) == 3, (
+        "fixture must be exactly 3 edits away for this test to mean anything"
+    )
+    event, _ = _turn(text_a=_NEAR_A, text_b=subtly_different, voice_requested=True)
+    assert _texts(event) == [_NEAR_A, subtly_different], (
+        f"a 3-edit segment was dropped as a restatement: {event.received!r}"
+    )
+
+
+def test_edit_distance_bound_reports_too_far_instead_of_the_real_distance():
+    assert _bounded_edit_distance("abc", "abc", 2) == 0
+    assert _bounded_edit_distance("abc", "abd", 2) == 1
+    assert _bounded_edit_distance("abc", "abcdefgh", 2) == 3, (
+        "a distance beyond the bound must be reported as bound + 1"
+    )
+
+
 def test_legitimate_intro_then_answer_survives():
     """Same structure, higher similarity than the real duplicate — must survive.
 
@@ -356,13 +449,7 @@ def test_voice_text_survives_a_dropped_post_tool_segment():
         seeded_voice_text=_DUP_A,
     )
     assert follow_up.await_count == 1
-    args = follow_up.await_args
-    assert args is not None, "send_streaming_follow_up was never awaited"
-    # The plugin passes the accumulated streaming text as a dict keyed by umo.
-    streaming_texts = args.args[4] if len(args.args) > 4 else None
-    spoken = ""
-    if isinstance(streaming_texts, dict):
-        spoken = streaming_texts.get(event.unified_msg_origin, "")
+    spoken = _spoken_text(follow_up, event)
     assert spoken.strip(), (
         "the turn would be voiced from an empty string; the delivered text must "
         f"stay the voice source (got {spoken!r})"

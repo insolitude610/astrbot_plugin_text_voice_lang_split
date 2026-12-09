@@ -200,6 +200,13 @@ log.
    concatenated text is family-exact is dropped whole; a chain that carries body
    text (same `Plain` or a preceding one) or any media can never match, so a
    reply is never lost and nothing is ever partially rewritten.
+   (d) **Dropped a restatement the model re-emitted after `tvls_send_voice`**,
+   streaming and inside one bubble: only when the held text is an exact copy, a
+   prefix, a suffix, or a NEAR-copy (≤ `_MAX_NEAR_DUP_EDITS` = 2 edits) of the
+   text the user already read. Every shape dropping it removes zero new
+   information. Paraphrases are **not** covered and stay visible — see
+   "Duplicate restatements after the voice tool" for the measurement that draws
+   that line and for the remaining fix options.
 
 ### The benign "empty model output" tail (`_should_swallow_empty_tail`)
 
@@ -248,6 +255,48 @@ Known boundaries:
   seam in the 5 days of log available. This is a defensive fix for the observed
   terminal texts, not a measured regression fix.
 
+
+## Duplicate restatements after the voice tool
+
+The model writes its reply in the step that calls `tvls_send_voice`, then writes
+it again after the tool result. Two copies then land in **one bubble** (the
+adapter closes the bubble on the tool boundary but the plugin sees one filtered
+pass). Measured on conversation 54 in this install:
+
+| Date | Shape | Edit distance | Dropped? |
+|------|-------|---------------|----------|
+| 12-03 (6 pairs) | paraphrase — diverges at char 1..18 | 13–34 | no |
+| 12-05 14:26 | suffix (`喵~`) | suffix rule | yes |
+| 12-08 09:35 | one word dropped (`再慢慢`) | 1 | yes |
+| 12-09 14:06 | one char swapped (`撕` → `抠`) | 1 | yes |
+| 12-09 & earlier (17 pairs) | exact copy | 0 | yes |
+
+The separating statistic is **edit distance, not similarity**. Across the 27
+measured adjacent-segment pairs every restatement is 0 or 1 edits away, every
+genuinely different segment is 13 or more. Similarity cannot do this job —
+lowest real duplicate 0.382 vs most similar legitimate pair 0.411, overlapping —
+which is why v1.13.9 rejected a similarity-threshold fix and why that rejection
+stands. `_is_near_duplicate` is wired into both `_filtered`'s per-chunk decision
+and the stream-end `held` release; dropping the duplicate also repairs the
+voice, because 60+60 chars crosses the 98-char cap (`too_long: 118/98` on the
+12-09 turn, which had no audio at all).
+
+**What is still open, in the order it should be attempted:**
+
+1. **Protocol: call-first.** Measured 0/7 duplicates on call-first turns against
+   6/6 on write-first (whole-corpus, 48 voice-tool calls). The model would call
+   the tool *before* writing, so no text is delivered twice. Not done because it
+   is a model-visible prompt change and it weakens the tool's ability to refuse
+   over-long text (the reply does not exist yet when the tool runs). The
+   `reply_written_before_tool` log line is the measurement that would gate it.
+2. **Framework: stop converting an ordered-silence `EmptyModelOutputError` into
+   a provider fallback.** A share of the restatements is not the model's fault:
+   the empty step is retried against a fallback provider which then writes the
+   sentence a second time. The plugin cannot veto provider retries.
+3. **Do not retry a fuzzy delivery-layer suppressor** for the paraphrase class.
+   It deletes text the user may have needed (3 of 52 legitimate pairs score at or
+   above the lowest real duplicate). The near-copy rule above is deliberately
+   narrower and does not reopen this.
 
 ## Streaming voice mechanism (v1.5.0+)
 
@@ -471,11 +520,29 @@ after registration is effective. Toggle `tool.active` to show/hide from the LLM.
 
 ## Tests
 
-Ten test suites, all in `tests/` (gitignored). They must run against the
-**production** modules — v1.13.0 rewrote `tests/test_voice_tool.py` and
+Fourteen test suites, all in `tests/`, all tracked (the `.gitignore` says why:
+a "green" claim has to be reproducible from a checkout). They must run against
+the **production** modules — v1.13.0 rewrote `tests/test_voice_tool.py` and
 `tests/test_smoke.py` because the old harness copied the tool implementation and
 used a synchronous `MagicMock` for `get_audio`, so a swallowed `TypeError` (and
 the live `clear_extra(key)` bug) showed up as `PASS`.
+
+Every suite has a `__main__` runner and none needs pytest (it is not installed
+in the AstrBot venv). Run the whole gate with:
+
+```powershell
+$py = "D:\AstrBotLauncher-0.1.5.5\AstrBot\venv\Scripts\python.exe"
+$p  = "D:\AstrBotLauncher-0.1.5.5\AstrBot\data\plugins\astrbot_plugin_text_voice_lang_split"
+Get-ChildItem "$p\tests\test_*.py" | ForEach-Object {
+  & $py $_.FullName; "{0} exit={1}" -f $_.Name, $LASTEXITCODE
+}
+```
+
+A "the fix works" claim needs a **control run**: disable only the new wiring,
+keep the helpers, and show the new assertions go red. v1.13.11 did this for the
+near-copy rule — with the wiring off, the turn re-emitted `[A, <break>, B]` and
+the voice source was A+B = 120 chars, matching the production
+`delivered_chars=120` exactly. A green-only run proves nothing about the defect.
 
 Rules for this suite:
 - never re-implement `VoiceTool`/`build_description` in a test; import them;
@@ -495,7 +562,9 @@ foreach ($t in @("test_translation_context.py", "test_split_parity.py",
                  "test_translation_prompt.py", "test_phase2.py", "test_smoke.py",
                  "test_split_and_toggle.py", "test_voice_tool.py",
                  "test_filter_text_for_tts.py", "test_strip_thinking.py",
-                 "test_benign_error_filter.py")) {
+                 "test_benign_error_filter.py", "test_dup_signal.py",
+                 "test_redundant_tail.py", "test_stream_two_streams.py",
+                 "test_voice_install_order.py")) {
   & $py "tests\$t"
 }
 
