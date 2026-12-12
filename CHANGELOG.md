@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.13.12
+
+- **元数据：插件身份统一到 `insolitude610`。** `metadata.yaml` 的 `author` 由 `solitude` 改为 `insolitude610`，与 GitHub 仓库归属（`github.com/insolitude610`）和 AstrBot Cloud 记录的 `publisher_namespace` 一致；`plugin_id` 随之变为 `insolitude610/astrbot_plugin_text_voice_lang_split`。AstrBot 4.30.4 起插件依赖声明（`dependencies`）与插件间服务调用（`ctx.service`）都以 `author/name` 作为键，身份统一后才能被其它插件稳定引用。
+- **版本范围补上界：`astrbot_version` 由 `>=4.22.0` 改为 `>=4.22.0,<5`。** 下限不变（`track_temporary_local_file` 自 4.22.0 才有）；本插件未在 5.x 上验证，先用上界挡住。
+
 ## v1.13.11
 
 - **修复：同一句话只差一个字，在一轮气泡里说了两遍。** 2026-12-09 14:06 实机复现（会话 54，seq 1148/1150）：模型在调用 `tvls_send_voice` 的那一步写了 60 字正文，工具返回后又重写一遍——**只有一个字不同**（`去撕它` → `去抠它`），其余逐字节相同。它既不是前缀也不是后缀，v1.13.10 的两条规则都放行，于是 `Streaming wrapper finished (delivered_chars=120)`：60 + 60 拼进同一个气泡（适配器在工具边界收气泡，用户看到的就是一句重复）。
