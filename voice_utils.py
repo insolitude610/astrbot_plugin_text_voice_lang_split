@@ -4,6 +4,7 @@ Extracted verbatim from main.py (pre-v1.8.0 split); methods became module
 functions with explicit dependency injection (context, config, event).
 """
 
+import asyncio
 import os
 import time
 from contextlib import asynccontextmanager
@@ -298,6 +299,100 @@ async def produce_voice_paths(
         return paths
 
 
+VOICE_PREFETCH_KEY = "_tvls_voice_prefetch"
+
+
+@dataclass
+class VoicePrefetch:
+    """Translate+TTS started at tool-call time, waiting for the stream to end.
+
+    This is only WARM audio. `send_streaming_follow_up` still owns delivery and
+    still speaks the turn's FINAL delivered text: `text` is the filtered text
+    the prefetch translated, and the audio is reused only when the delivered
+    text is byte-identical to it. A reply the model extends or restates after
+    the tool call therefore falls back to a fresh translate, so a voice can
+    never speak text the user did not receive.
+    """
+
+    text: str
+    task: "asyncio.Task"
+    consumed: bool = False
+
+
+def start_voice_prefetch(
+    context, config, event, gate, tts_provider, semaphore
+) -> VoicePrefetch:
+    """Start translate+TTS now instead of after the stream finishes.
+
+    The voice tool runs while the platform is still consuming the turn's single
+    stream, and on the measured write-first turns the complete reply has
+    already been delivered at that moment. Doing the work here overlaps the
+    model's post-tool step, which is otherwise spent waiting — it is the
+    difference between "text … 8-15 s … voice" and "text, voice".
+    """
+    task = asyncio.create_task(
+        produce_voice_paths(context, config, event, gate.text, tts_provider, semaphore),
+        name="tvls-voice-prefetch",
+    )
+    return VoicePrefetch(text=gate.text, task=task)
+
+
+def take_voice_prefetch(event) -> "VoicePrefetch | None":
+    """Pop this turn's prefetch off the event (the stream-end consumer owns it)."""
+    prefetch = event.get_extra(VOICE_PREFETCH_KEY, None)
+    event.set_extra(VOICE_PREFETCH_KEY, None)
+    return prefetch if isinstance(prefetch, VoicePrefetch) else None
+
+
+def discard_voice_prefetch(prefetch) -> None:
+    """Cancel or delete prefetched audio that will not be sent.
+
+    Called on every path that does not reuse the audio (failed stream, early
+    refusal, restatement that changed the text). Idempotent because the reuse
+    path marks the prefetch consumed before awaiting it.
+    """
+    if not isinstance(prefetch, VoicePrefetch) or prefetch.consumed:
+        return
+    prefetch.consumed = True
+    task = prefetch.task
+    if not task.done():
+        # `produce_voice_paths` deletes whatever it already generated when it
+        # is cancelled, so nothing leaks.
+        task.cancel()
+        return
+    try:
+        paths = task.result()
+    except BaseException:  # noqa: BLE001 - a failed prefetch left no audio
+        return
+    for path, _ in paths or []:
+        try:
+            os.remove(path)
+        except OSError:
+            logger.debug(
+                f"[text_voice_lang_split] Prefetch temp file already gone: {path}"
+            )
+
+
+async def await_voice_prefetch(prefetch) -> "list[tuple[str, str]] | None":
+    """Await the early audio; None means it failed (no second attempt).
+
+    A failure here is the same single attempt the stream-end path would have
+    made — just earlier — so the turn ships text only. Retrying would translate
+    the identical text twice and could fail the same way.
+    """
+    prefetch.consumed = True
+    try:
+        return await prefetch.task
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - produce_voice_paths already logged it
+        logger.warning(
+            "[text_voice_lang_split] Voice prefetch failed; the reply ships "
+            "without a voice (no second attempt: same request, same failure)"
+        )
+        return None
+
+
 async def send_streaming_follow_up(
     context,
     config,
@@ -317,7 +412,42 @@ async def send_streaming_follow_up(
     `stream_ok` reports whether the text stream itself completed. A failed
     stream means the user never received the text, so voicing it would speak
     content the user never saw: log and consume the turn's request instead.
+
+    This is also the single place the early prefetch is settled: audio produced
+    at tool-call time is reused only when the delivered text did not change,
+    and discarded otherwise, so no turn can ever be voiced from stale text.
     """
+    prefetch = take_voice_prefetch(event)
+    try:
+        await _deliver_streaming_follow_up(
+            context,
+            config,
+            event,
+            session_key,
+            streaming_texts,
+            filter_patterns,
+            semaphore,
+            prefetch,
+            stream_ok=stream_ok,
+        )
+    finally:
+        # No-op once the audio was reused or a fresh attempt replaced it; this
+        # only cancels/deletes work an early return made useless.
+        discard_voice_prefetch(prefetch)
+
+
+async def _deliver_streaming_follow_up(
+    context,
+    config,
+    event,
+    session_key: str,
+    streaming_texts: dict,
+    filter_patterns,
+    semaphore,
+    prefetch: "VoicePrefetch | None",
+    stream_ok: bool = True,
+) -> None:
+    """The delivery body: gate, then reuse the prefetch or produce audio."""
     if not stream_ok:
         logger.warning(
             "[text_voice_lang_split] Text stream failed; skipping the streaming "
@@ -366,19 +496,41 @@ async def send_streaming_follow_up(
         )
         return
 
-    logger.info(
-        f"[text_voice_lang_split] Streaming: translating '{accumulated[:50]}...'"
-    )
-
-    voice = await produce_voice_paths(
-        context, config, event, gate.text, tts_provider, semaphore
-    )
-    if voice is None:
-        logger.warning(
-            "[text_voice_lang_split] Streaming translation/TTS failed; "
-            "text delivered without a voice"
+    if prefetch is not None and prefetch.text == gate.text:
+        # The user received exactly the text this prefetch translated, so the
+        # audio is already the right audio — send it instead of paying for a
+        # second translate+TTS after the stream.
+        logger.info(
+            "[text_voice_lang_split] Reusing the voice prefetched at tool-call "
+            f"time ({len(prefetch.text)} chars); the delivered text is unchanged"
         )
-        return
+        voice = await await_voice_prefetch(prefetch)
+        if voice is None:
+            logger.warning(
+                "[text_voice_lang_split] Streaming translation/TTS failed; "
+                "text delivered without a voice"
+            )
+            return
+    else:
+        if prefetch is not None:
+            logger.info(
+                "[text_voice_lang_split] Discarding the prefetched voice: the "
+                f"delivered text changed ({len(prefetch.text)} -> "
+                f"{len(gate.text)} chars), so the voice is rebuilt from what the "
+                "user actually read"
+            )
+        logger.info(
+            f"[text_voice_lang_split] Streaming: translating '{accumulated[:50]}...'"
+        )
+        voice = await produce_voice_paths(
+            context, config, event, gate.text, tts_provider, semaphore
+        )
+        if voice is None:
+            logger.warning(
+                "[text_voice_lang_split] Streaming translation/TTS failed; "
+                "text delivered without a voice"
+            )
+            return
 
     for path, _ in voice:
         event.track_temporary_local_file(path)

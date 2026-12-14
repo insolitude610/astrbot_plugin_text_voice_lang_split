@@ -405,6 +405,11 @@ class TextVoiceLangSplit(Star):
                 "[text_voice_lang_split] A voice requested in the previous turn "
                 "was never delivered (the final message was not sent)"
             )
+        # A prefetch still pending here was never consumed (its turn did not
+        # reach the stream-end consumer); cancel it so the audio cannot leak.
+        voice_utils.discard_voice_prefetch(
+            event.get_extra(voice_utils.VOICE_PREFETCH_KEY, None)
+        )
         for key in (
             "_tvls_decorated",
             "_tvls_pipeline_delivered",
@@ -412,6 +417,8 @@ class TextVoiceLangSplit(Star):
             "_tvls_voice_requested",
             "_tvls_deferred_voice_sent",
             "_tvls_text_seen",
+            "_tvls_stream_text",
+            voice_utils.VOICE_PREFETCH_KEY,
         ):
             event.set_extra(key, None)
 
@@ -467,6 +474,69 @@ class TextVoiceLangSplit(Star):
     def voice_gate_for_text(self, text: str) -> voice_utils.VoiceGate:
         """Gate helper shared by the tool and the turn-end service."""
         return voice_utils.voice_gate_text(text, self.config, self._filter_patterns)
+
+    def start_voice_prefetch(self, event: AstrMessageEvent) -> None:
+        """Warm the voice as soon as the reply text exists (tool-call time).
+
+        The newest AstrBot runs a turn as ONE `send_streaming` call and executes
+        the voice tool while that stream is still being consumed, so for the
+        measured write-first turns (`reply_written_before_tool=True`, the common
+        shape) the complete reply has already reached the user at this moment.
+        Translating and synthesising now overlaps the model's post-tool step,
+        which is otherwise pure waiting: the gap between the text bubble and the
+        voice drops from translate+TTS (8-15 s measured) to the send itself.
+
+        Only a PREFETCH: `send_streaming_follow_up` still owns delivery and
+        still speaks the FINAL delivered text. The audio is reused only when
+        that text is identical to the snapshot translated here, so a reply the
+        model extends or restates after the tool call is never voiced from stale
+        text — it is rebuilt from what the user actually read.
+        """
+        if self._terminated:
+            return
+        if not self.config.get("prefetch_voice_during_stream", True):
+            return
+        if not getattr(event, "_tvls_stream_patched", False):
+            # `send_streaming_follow_up` is the only consumer: without the
+            # wrapper the audio would never be sent, nor cleaned up.
+            return
+        if event.get_extra("_tvls_deferred_voice_sent", False):
+            return
+        if event.get_extra(voice_utils.VOICE_PREFETCH_KEY, None) is not None:
+            return
+        text = str(event.get_extra("_tvls_stream_text", "") or "").strip()
+        if not text:
+            # Call-first turn: nothing has been delivered yet, so there is no
+            # text to translate. Delivery waits for the stream to finish.
+            logger.debug(
+                "[text_voice_lang_split] Voice prefetch skipped: no text was "
+                "delivered before the tool call (call-first turn)"
+            )
+            return
+        gate = self.voice_gate_for_text(text)
+        if not gate.ok:
+            # The follow-up logs the refusal with both numbers; translating a
+            # turn that cannot be voiced would only burn tokens.
+            return
+        tts_provider = self.context.get_using_tts_provider(event.unified_msg_origin)
+        if not tts_provider:
+            return
+        event.set_extra(
+            voice_utils.VOICE_PREFETCH_KEY,
+            voice_utils.start_voice_prefetch(
+                self.context,
+                self.config,
+                event,
+                gate,
+                tts_provider,
+                self._tts_semaphore,
+            ),
+        )
+        logger.info(
+            "[text_voice_lang_split] Voice prefetch started at tool-call time "
+            f"({len(gate.text)} chars): translate+TTS now overlap the rest of "
+            "the stream"
+        )
 
     async def _suppress_duplicate_tool_text(
         self, event: AstrMessageEvent, result
@@ -803,6 +873,32 @@ class TextVoiceLangSplit(Star):
             delivered: list[str] = []
             swallowed = False
             dropped_repeat = False
+
+            def _remember(piece_text: str) -> None:
+                """Append forwarded text and publish it for the voice tool.
+
+                The tool runs while this generator is still being consumed, so
+                `_tvls_stream_text` is the only way it can see the reply that
+                already reached the user — that snapshot is exactly what the
+                voice prefetch translates. Setting `_tvls_text_seen` here too
+                keeps the "reply was written BEFORE the tool call" signal and
+                the text it describes from ever disagreeing.
+
+                Measured on conversation 54, that ordering is the duplicate
+                condition: 6/6 recall and 0/42 false positives (write-first
+                text-before-tool 6/6 duplicated; text-after-tool 0/35;
+                call-first 0/7). It is also the ONLY reliable signal here —
+                `show_tool_use_status=false` means `agent_output.py:296` never
+                yields a `break` and `:302` never sends a `tool_call` chain,
+                and `MessageCompleted` yields an empty chain on streaming turns
+                (`agent_output.py:273-279`).
+                """
+                if not piece_text.strip():
+                    return
+                delivered.append(piece_text)
+                event.set_extra("_tvls_stream_text", "".join(delivered))
+                event.set_extra("_tvls_text_seen", True)
+
             # One line per streamed turn: proves in astrbot.log that the wrapper
             # actually ran. Installation alone is not evidence — on 4.30 the old
             # install point was reached too late for the platform call, and only
@@ -910,27 +1006,10 @@ class TextVoiceLangSplit(Star):
 
                     while held:
                         held_chain, held_piece = held.pop(0)
-                        if held_piece.strip():
-                            delivered.append(held_piece)
+                        _remember(held_piece)
                         yield held_chain
 
-                    if piece.strip():
-                        delivered.append(piece)
-                        # Record that the turn has already emitted text. The
-                        # voice tool reads this the moment it is called (it runs
-                        # while this generator is still being consumed), which
-                        # makes "the reply was written BEFORE the tool call"
-                        # observable at runtime. Measured on conversation 54,
-                        # that ordering is the duplicate condition: 6/6 recall
-                        # and 0/42 false positives (write-first text-before-tool
-                        # 6/6 duplicated; text-after-tool 0/35; call-first 0/7).
-                        # It is also the ONLY reliable signal here —
-                        # `show_tool_use_status=false` means
-                        # `agent_output.py:296` never yields a `break` and `:302`
-                        # never sends a `tool_call` chain, and `MessageCompleted`
-                        # yields an empty chain on streaming turns
-                        # (`agent_output.py:273-279`).
-                        event.set_extra("_tvls_text_seen", True)
+                    _remember(piece)
                     yield chain
 
                 if held:

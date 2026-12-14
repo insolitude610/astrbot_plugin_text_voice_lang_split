@@ -200,14 +200,24 @@ class VoiceTool(FunctionTool[AstrAgentContext]):
                 return _UNAVAILABLE
 
         event.set_extra("_tvls_voice_requested", True)
-        # OBSERVABILITY ONLY for now: record whether the reply had already been
-        # written when the tool ran. On conversation 54 that ordering is the
-        # duplicate condition (6/6 recall, 0/42 false positives), so this line
-        # is the measurement that decides whether the delivery-layer suppressor
-        # can be enabled safely. Nothing is dropped based on it yet.
+        # Record whether the reply had already been written when the tool ran.
+        # On conversation 54 that ordering is the duplicate condition (6/6
+        # recall, 0/42 false positives), so the delivery layer uses it to decide
+        # what it may suppress. It is also what makes the early voice prefetch
+        # possible: when the reply is already delivered, its text is complete
+        # and translating it now overlaps the model's post-tool step.
         logger.info(
             "[text_voice_lang_split] Voice tool recorded a request "
             f"(reply_written_before_tool="
             f"{bool(event.get_extra('_tvls_text_seen', False))})"
         )
+        if plugin is not None:
+            try:
+                plugin.start_voice_prefetch(event)
+            except Exception:
+                logger.warning(
+                    "[text_voice_lang_split] Voice prefetch could not start; the "
+                    "turn will be voiced after the stream finishes",
+                    exc_info=True,
+                )
         return _QUEUED

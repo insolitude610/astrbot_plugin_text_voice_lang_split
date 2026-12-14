@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.13.13
+
+- **优化（核心）：语音不再等整段文字发完才开始做。** 流式回合里，语音一直是在 `Streaming wrapper finished` 之后才翻译 + TTS。2026-12-14 00:48–00:50 三轮实测，文字发完之后还要再等 **14、42、12 秒**；42 秒那轮（正文 00:49:25 发出）语音直到 00:50:07 才到，已经排到用户下一条消息和下一轮回复之后。慢在两处叠加：翻译请求约 **1.08 万输入 token**（`translate_context_rounds=10`、上限 2 万字，当晚窗口 22 条消息 8039 字），正常 4.2–8.9 秒，但模型偶尔多想——00:49:27 那次输出了 **1845 个 token**（同模型其他调用只有 166–201 个），单次 **34.1 秒**；TTS 再 2.5–4 秒。
+  - **改为工具调用时就开跑。** 模型调用 `tvls_send_voice` 时正文通常已经写好（实测 `reply_written_before_tool=True` 占绝大多数）：包装器把已投递文本发布到 `_tvls_stream_text`，`VoiceTool.call()` 立刻启动 translate+TTS（`voice_utils.start_voice_prefetch`），与模型「工具之后的收尾步」并行——那 10–16 秒原本是纯等待。
+  - **只预取，不送达。** 送达权仍在 `send_streaming_follow_up`：它拿到的**最终**投递文本与预取文本逐字相同（同样过 `voice_gate_text`）才复用音频；不同就丢弃预取、按用户真正读到的文本重做。所以「模型在工具之后又补写正文」的回合永远不会念出用户没看到的旧文本。
+  - **一次尝试，不打两次。** 预取失败则该轮无语音（与 v1.13.5 起的语义一致），不在流末重试同一请求。
+  - **不留垃圾。** 未复用的预取在流失败、早退、文本变化时取消或删除（`discard_voice_prefetch`，幂等）；取消时由 `produce_voice_paths` 的 `BaseException` 分支清掉已生成分片；复用路径仍走 `event.track_temporary_local_file`，由管线清理。
+  - **可关。** 新配置 `prefetch_voice_during_stream`（默认 true），关掉即回到「流末再生成」的旧行为。
+- **测试**：新增 `tests/test_voice_prefetch.py`（12/12），钉住「工具调用启动预取」「文本不变时复用且不二次翻译」「文本变了丢弃重做并删除旧文件」「流失败丢弃」「预取失败不重试」「预取未完成时等待而不是再翻一次」「关掉配置不预取」。**做了对照组**：把工具接线与流末复用分别退回旧行为，对应断言为 **红**（前者预取键为空，后者 `audio was produced twice`）；恢复后 12/12。全量 15 套、0 失败。
+- **已知边界**：正文在工具之后才写的回合（call-first，实测 0/7）没有可预取的文本，仍走原路径；预取与主对话并发，若 Provider 对同一 key 有并发上限，二者会互相排队（本机聊天走 aihubmix、翻译走 commandcode，未观察到互相阻塞）。
+
 ## v1.13.12
 
 - **元数据：插件身份统一到 `insolitude610`。** `metadata.yaml` 的 `author` 由 `solitude` 改为 `insolitude610`，与 GitHub 仓库归属（`github.com/insolitude610`）和 AstrBot Cloud 记录的 `publisher_namespace` 一致；`plugin_id` 随之变为 `insolitude610/astrbot_plugin_text_voice_lang_split`。AstrBot 4.30.4 起插件依赖声明（`dependencies`）与插件间服务调用（`ctx.service`）都以 `author/name` 作为键，身份统一后才能被其它插件稳定引用。

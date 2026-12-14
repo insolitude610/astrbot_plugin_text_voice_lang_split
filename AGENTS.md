@@ -347,6 +347,38 @@ single streaming voice owner: it consumes `_tvls_deferred_voice_sent` **only
 after a successful send**, warns on a partial send, and skips the voice entirely
 when `stream_ok` is False (the user never received the text).
 
+### Tool-call-time voice prefetch (v1.13.13)
+
+`prefetch_voice_during_stream` (default true) starts translate+TTS when
+`tvls_send_voice` is called. The tool runs while the turn's single stream is
+still being consumed, and on the measured write-first turns the reply has
+already been delivered at that moment (`reply_written_before_tool=True`), so the
+work overlaps the model's post-tool step — 10-16 s of pure waiting in the
+2026-12-14 measurement (00:48-00:50: voice arrived 14/42/12 s after the text).
+
+Wiring: the wrapper publishes `_tvls_stream_text` from `_remember()` (the same
+place it sets `_tvls_text_seen`), `VoiceTool.call()` calls
+`plugin.start_voice_prefetch(event)`, and `voice_utils` owns the task.
+
+Rules that keep it safe:
+
+- **The wrapper still owns delivery, and still speaks the FINAL text.**
+  `send_streaming_follow_up` reuses the audio only when
+  `VoicePrefetch.text == gate.text` (both `voice_gate_text`-filtered). Any
+  difference discards the audio and rebuilds it, so a reply the model extends
+  after the tool call can never be voiced from stale text (invariant 4 holds).
+- **One attempt.** A failed prefetch is not retried at stream end — the turn
+  ships text only, the same semantics as v1.13.5's "consume the request".
+- **Nothing leaks.** `discard_voice_prefetch` is idempotent and runs in the
+  wrapper's `finally`; a cancelled task deletes partial files through
+  `produce_voice_paths`'s `BaseException` branch; only audio that is actually
+  sent goes through `event.track_temporary_local_file`.
+- **No wrapper, no prefetch.** `start_voice_prefetch` returns early unless
+  `_tvls_stream_patched` is set: without the wrapper nothing would consume the
+  audio or free it (the 4.30 install-order failure mode).
+- **Call-first turns are unchanged**: no text exists at tool time, so there is
+  nothing to prefetch and the stream-end path translates as before.
+
 ## `_strip_thinking` regex — CRITICAL
 
 ```python
