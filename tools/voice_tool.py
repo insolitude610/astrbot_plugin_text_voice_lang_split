@@ -154,7 +154,7 @@ class VoiceTool(FunctionTool[AstrAgentContext]):
 
     async def call(
         self, context: ContextWrapper[AstrAgentContext], **kwargs: Any
-    ) -> str:
+    ) -> str | None:
         """Record a voice request, or explain truthfully why there is none.
 
         The tool runs before the reply is complete, so it must NOT decide the
@@ -220,4 +220,33 @@ class VoiceTool(FunctionTool[AstrAgentContext]):
                     "turn will be voiced after the stream finishes",
                     exc_info=True,
                 )
+
+        # 正文在调用之前就已经投递完毕：语音交给 send_streaming_follow_up，
+        # 本轮到此为止，不再让模型写第二段。
+        #
+        # 返回 None 是 AstrBot 官方支持的「工具直接发消息」写法：
+        #   astrbot/core/astr_agent_runtime/tool_executor.py  -> resp is None 时 yield None
+        #   astrbot/core/agent/runners/tool_loop_agent_runner.py:1937
+        #       elif resp is None: ... _transition_state(AgentState.DONE)
+        # 于是 Agent Loop 立即结束，不会再发第二次模型请求。
+        #
+        # 为什么必须这么做：那第二次请求没有任何信息价值（正文已经在
+        # _tvls_stream_text 里发完了），却会把整段上下文再送去判定一次。
+        # 2026-12-15 00:42（会话 54）实测：第一次请求正常出字 37 token，
+        # 工具之后那次被上游判 400 content_policy_violation，AstrBot 降级到
+        # deepseek 又补了一句「收到啦，主人别急喵~」，用户侧看到/听到的是
+        # 两个模型各说一半拼起来的一段话。文字层无解——v1.13.3 试过用提示词
+        # 让模型别再写，上游直接把整轮变成空回复；只有结构层能真正省掉这次请求。
+        #
+        # clear_result() 是必要的：executor 在 resp is None 分支里会
+        # `if res := event.get_result(): await event.send(...)`，正文若仍挂在
+        # 结果上会被当成 tool_direct_result 再发一遍。
+        if bool(event.get_extra("_tvls_text_seen", False)):
+            event.clear_result()
+            logger.info(
+                "[text_voice_lang_split] Voice tool ends the turn after delivery "
+                "(reply_written_before_tool=True): no post-tool LLM step"
+            )
+            return None
+
         return _QUEUED

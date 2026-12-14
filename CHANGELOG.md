@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.13.14
+
+- **修复（核心）：发语音那一轮会多出一段「另一个模型说的话」。** 2026-12-15 00:42（会话 54）实测：`tvls_send_voice` 被调用的那一步，gemini 先正常出字 37 token 并投递正文，工具返回后 Agent Loop 必须再请模型「收尾」——第二次请求把同一份上下文又送去判定一次，被上游判 `400 content_policy_violation`，AstrBot 降级到 `commandcode/deepseek-v4.1-flash` 又生成了一句「收到啦，主人别急喵~」。用户侧看到的是两段话前后拼接，语音念的也是拼接后的文本，看起来像机器人在「爆」。同一晚 4 次语音轮（23:09 / 00:24 / 00:32 / 00:42）**4/4 都中了同一剧本**：第一次请求成功（都带 `tool_calls`），第二次请求失败（3 次空回复 + 1 次 400），最后由 deepseek 补一句。
+  - **改为在工具里结束本轮。** 当 `reply_written_before_tool=True`（正文已在 `_tvls_stream_text` 里投递完毕）时，`VoiceTool.call()` 返回 `None`。这是 AstrBot 官方支持的「工具直接发消息给用户」写法：`astr_agent_runtime/tool_executor.py` 对 `resp is None` 走 `yield None`，`runners/tool_loop_agent_runner.py:1937` 的 `elif resp is None` 分支把状态切到 `AgentState.DONE`，主循环随即退出——**第二次模型请求根本不发生**，也就没有降级补刀。
+  - **为什么不能靠提示词。** v1.13.3 曾让工具结果写「不要再写任何内容」，上游把整轮变成了空回复（`no usable output`），本版注释里保留着那次实验的结论。措辞层管不住，只能在结构层把请求省掉。
+  - **`event.clear_result()` 是必要配套。** executor 的 `resp is None` 分支会 `if res := event.get_result(): await event.send(...)`，正文若仍挂在结果上会被当成 `tool_direct_result` 再发一遍；返回 `None` 前先清空，避免用另一种方式重复。
+  - **只在投递之后短路。** 若工具是在正文之前被调用（call-first 时序），仍返回 `_QUEUED` 走原路径，不影响既有语义。
+  - **可观测。** 短路时新增一行日志 `Voice tool ends the turn after delivery (reply_written_before_tool=True): no post-tool LLM step`，可据此确认本轮只发生过 1 次模型请求。
+- **已知边界**：本版只消掉「工具之后那次多余的请求」。第一次请求本身仍可能被上游内容过滤拦下（那是上下文内容问题，靠清记忆/档案解决），此时依旧会降级 deepseek 出字——但不会再出现「两段拼接」。
+
 ## v1.13.13
 
 - **优化（核心）：语音不再等整段文字发完才开始做。** 流式回合里，语音一直是在 `Streaming wrapper finished` 之后才翻译 + TTS。2026-12-14 00:48–00:50 三轮实测，文字发完之后还要再等 **14、42、12 秒**；42 秒那轮（正文 00:49:25 发出）语音直到 00:50:07 才到，已经排到用户下一条消息和下一轮回复之后。慢在两处叠加：翻译请求约 **1.08 万输入 token**（`translate_context_rounds=10`、上限 2 万字，当晚窗口 22 条消息 8039 字），正常 4.2–8.9 秒，但模型偶尔多想——00:49:27 那次输出了 **1845 个 token**（同模型其他调用只有 166–201 个），单次 **34.1 秒**；TTS 再 2.5–4 秒。
